@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
-  <title id="title">ExplorerTags Tray Icon (Small-Size Optical Cut)</title>
+  <title id="title">ExplorerVision Tray Icon (Small-Size Optical Cut)</title>
   <!-- Exact 45-deg optical small-size cut: margins 12, wider negative-space channel, bold eyelet r=18 -->
   <path fill="#7C3AED" d="M 28 36 H 96 L 122 62 H 176 L 98 140 L 176 218 H 28 A 16 16 0 0 1 12 202 V 52 A 16 16 0 0 1 28 36 Z"/>
   <path fill="#C084FC" fill-rule="evenodd" d="M 204 62 H 228 A 16 16 0 0 1 244 78 V 170 L 200 214 L 126 140 Z M 204 100 A 18 18 0 1 0 204.01 100 Z"/>

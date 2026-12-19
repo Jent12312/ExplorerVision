@@ -1228,9 +1228,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "explorer-tags-core"
-version = "2.1.0"
+name = "explorer-glass-core"
+version = "0.1.0"
 dependencies = [
+ "explorer-glass-dwm",
+ "serde",
+ "serde_json",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "explorer-glass-dwm"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "explorer-glass-sandbox"
+version = "0.1.0"
+dependencies = [
+ "explorer-glass-core",
+ "explorer-glass-dwm",
+ "serde_json",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "explorer-tags-core"
+version = "2.2.0"
+dependencies = [
+ "explorer-glass-core",
+ "explorer-glass-dwm",
  "image",
  "msvc-demangler",
  "pdb",
@@ -1243,8 +1276,10 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-shell"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
+ "explorer-glass-core",
+ "explorer-glass-dwm",
  "explorer-tags-core",
  "minhook",
  "serde",
@@ -1258,10 +1293,12 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-tray"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "cfb",
  "csv",
+ "explorer-glass-core",
+ "explorer-glass-dwm",
  "explorer-tags-core",
  "image",
  "pulldown-cmark",
@@ -1280,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-ui"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "explorer-tags-core",
  "image",

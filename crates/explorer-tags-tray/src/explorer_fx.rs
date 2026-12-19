@@ -566,8 +566,23 @@ fn apply_to_single_window(
     unsafe {
         let curr_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let curr_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let (actions, next_saved) =
+        let (mut actions, next_saved) =
             compute_window_fx_actions(trigger, is_active, cfg, saved, curr_style, curr_ex);
+
+        // Взаимное исключение: при активном DirectComposition Glass нельзя вешать WS_EX_LAYERED или менять GWL_STYLE
+        let glass_active = explorer_tags_core::load_glass_config().mode
+            == explorer_glass_core::ExplorerBackdropMode::Glass;
+        if glass_active {
+            let layered_flag = WS_EX_LAYERED.0 as isize;
+            if (curr_ex & layered_flag) != 0 {
+                actions.set_layered_bit = Some(false);
+            } else {
+                actions.set_layered_bit = None;
+            }
+            actions.set_alpha = None;
+            actions.new_style = None;
+            actions.refresh_frame = false;
+        }
 
         if next_saved != saved {
             if let Ok(mut rt) = runtime().lock() {

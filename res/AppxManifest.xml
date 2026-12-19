@@ -12,7 +12,7 @@
   <Identity
     Name="Atabek.ExplorerTags"
     Publisher="CN=Atabek"
-    Version="2.1.0.0" />
+    Version="2.2.0.0" />
 
   <Properties>
     <DisplayName>ExplorerVision</DisplayName>
@@ -37,7 +37,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="ExplorerVision"
-        Description="Цветовая маркировка папок, теги, QuickLook и размеры папок в Проводнике"
+        Description="Текстурное стекло DirectComposition, цветные папки, теги, QuickLook и размеры папок в Проводнике"
         Square150x150Logo="assets\brand\explorertags.ico"
         Square44x44Logo="assets\brand\explorertags.ico"
         BackgroundColor="transparent"

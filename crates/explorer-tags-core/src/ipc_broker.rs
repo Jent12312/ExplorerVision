@@ -54,9 +54,10 @@ pub enum BrokerRequest {
     GetFolderSize { path: String, allow_walk: bool },
     GetItemTags { path: String },
     GetFxConfig,
+    GetGlassState,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum BrokerResponse {
     Pong,
@@ -70,6 +71,9 @@ pub enum BrokerResponse {
     },
     FxConfig {
         config: ExplorerFxSnapshot,
+    },
+    GlassState {
+        payload: crate::glass_ipc::GlassLivePayload,
     },
     Error {
         message: String,
@@ -324,6 +328,9 @@ mod tests {
             },
             BrokerRequest::GetFxConfig => BrokerResponse::FxConfig {
                 config: ExplorerFxSnapshot::default(),
+            },
+            BrokerRequest::GetGlassState => BrokerResponse::GlassState {
+                payload: crate::glass_ipc::GlassLivePayload::default(),
             },
         });
 

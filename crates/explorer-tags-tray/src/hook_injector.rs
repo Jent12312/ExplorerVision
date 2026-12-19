@@ -345,19 +345,21 @@ where
                 let mut last_full_scan = std::time::Instant::now();
 
                 loop {
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_secs(1));
 
+                    let pids = list_explorer_pids();
                     let all_alive = !st.attached_pids.is_empty()
                         && st.attached_pids.iter().all(|&pid| is_pid_alive(pid));
+                    let has_new_pid = pids.iter().any(|pid| !st.attached_pids.contains(pid));
                     let periodic_due = last_full_scan.elapsed() >= Duration::from_secs(30);
 
-                    if !all_alive || periodic_due {
+                    if !all_alive || has_new_pid || periodic_due {
                         last_full_scan = std::time::Instant::now();
-                        let pids = list_explorer_pids();
-                        let need_attach = pids.iter().any(|&pid| {
-                            !st.attached_pids.contains(&pid)
-                                || find_remote_module_base(pid, "ExplorerTags.dll").is_none()
-                        });
+                        let need_attach = has_new_pid
+                            || pids.iter().any(|&pid| {
+                                !st.attached_pids.contains(&pid)
+                                    || find_remote_module_base(pid, "ExplorerTags.dll").is_none()
+                            });
                         if need_attach {
                             st = attach_to_all_explorers(false);
                             on_status_updated();

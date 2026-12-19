@@ -5,23 +5,30 @@ slint::include_modules!();
 mod autostart;
 mod explorer_fx;
 mod folder_size_service;
+mod glass_ui;
 mod hook_injector;
 mod quick_look;
 mod tray;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
 use explorer_fx::{BorderMode, ExplorerFxConfig};
+use explorer_glass_core::{ExplorerBackdropMode, GlassConfig};
+use explorer_glass_dwm::{
+    detect_os_build, load_cached_probe, read_dwmapi_fingerprint, run_in_process_probe,
+    run_or_load_cached_probe,
+};
 use explorer_tags_core::{
     detect_system_theme, format_size_human, get_or_create_tinted_icon, is_everything_ipc_available,
-    read_item_tags, reset_item, resolve_folder_by_file_id, start_broker_server, BrokerRequest,
-    BrokerResponse, FolderRegistry, FolderSizeOptions, IoLoadProfile, TagsStore,
+    load_glass_config, publish_glass_state, read_item_tags, reset_item,
+    resolve_folder_by_file_id, save_glass_config, start_broker_server, BrokerRequest,
+    BrokerResponse, FolderRegistry, FolderSizeOptions, GlassLivePayload, IoLoadProfile, TagsStore,
 };
 use folder_size_service::FolderSizeService;
 use quick_look::keyboard_hook::{
     get_last_explorer_hwnd, is_our_quicklook_window, is_quicklook_enabled, is_quicklook_open,
-    set_last_explorer_hwnd, set_on_close, set_on_fx_hotkey, set_on_trigger, set_quicklook_enabled,
-    set_quicklook_hwnd_for_kbd, set_quicklook_open, start_keyboard_hook, stop_keyboard_hook,
-    trigger_quicklook_close_from_window,
+    set_last_explorer_hwnd, set_on_close, set_on_fx_hotkey, set_on_glass_kill_hotkey,
+    set_on_trigger, set_quicklook_enabled, set_quicklook_hwnd_for_kbd, set_quicklook_open,
+    start_keyboard_hook, stop_keyboard_hook, trigger_quicklook_close_from_window,
 };
 use quick_look::mouse_hook::{
     dispatch_mouse_wheel, set_on_mouse_close, set_on_mouse_wheel, set_quicklook_hwnd_for_mouse,
@@ -107,7 +114,96 @@ fn chrono_or_simple() -> String {
     format!("{:?}", std::time::SystemTime::now())
 }
 
+static GLASS_LIVE_STATE: std::sync::OnceLock<Mutex<GlassLivePayload>> =
+    std::sync::OnceLock::new();
+
+fn glass_state_lock() -> &'static Mutex<GlassLivePayload> {
+    GLASS_LIVE_STATE.get_or_init(|| {
+        let mut payload = GlassLivePayload::default();
+        payload.config = load_glass_config();
+        let os = detect_os_build();
+        if let Ok(fp) = read_dwmapi_fingerprint() {
+            if let Some(cached) = load_cached_probe(&TagsStore::app_data_dir(), &os, &fp) {
+                payload.capability = cached.backend;
+            }
+        }
+        Mutex::new(payload)
+    })
+}
+
+fn current_glass_payload() -> GlassLivePayload {
+    glass_state_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn handle_cli_args() -> Option<Result<(), Box<dyn std::error::Error>>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe-dwm") {
+        let report = run_in_process_probe();
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            println!("{json}");
+        }
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--glass-on") {
+        let mut cfg = load_glass_config();
+        cfg.mode = ExplorerBackdropMode::Glass;
+        let _ = save_glass_config(&cfg);
+        let mut payload = current_glass_payload();
+        payload.kill_switch = false;
+        payload.config = cfg;
+        let _ = publish_glass_state(&payload);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--glass-off") {
+        let mut cfg = load_glass_config();
+        cfg.mode = ExplorerBackdropMode::Off;
+        let _ = save_glass_config(&cfg);
+        let mut payload = current_glass_payload();
+        payload.kill_switch = false;
+        payload.config = cfg;
+        let _ = publish_glass_state(&payload);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--glass-kill") {
+        let mut payload = current_glass_payload();
+        payload.kill_switch = true;
+        let _ = publish_glass_state(&payload);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        return Some(Ok(()));
+    }
+    if args.iter().any(|a| a == "--glass-diag") {
+        let mut payload = explorer_tags_core::read_glass_shm_snapshot()
+            .map(|s| s.payload)
+            .unwrap_or_else(current_glass_payload);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        payload.diag_seq = payload.diag_seq.saturating_add(1).max(ts);
+        let _ = publish_glass_state(&payload);
+        std::thread::sleep(std::time::Duration::from_millis(2600));
+        let log_path = TagsStore::app_data_dir().join("glass_diag.log");
+        println!("DIAG_LOG: {}", log_path.display());
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            println!("{text}");
+        } else {
+            println!("(glass_diag.log not created yet)");
+        }
+        return Some(Ok(()));
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(res) = handle_cli_args() {
+        return res;
+    }
+
     let _instance_guard = match acquire_single_instance() {
         Some(g) => g,
         None => {
@@ -206,6 +302,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             BrokerRequest::GetFxConfig => BrokerResponse::FxConfig {
                 config: explorer_fx::get_config().to_snapshot(),
             },
+            BrokerRequest::GetGlassState => BrokerResponse::GlassState {
+                payload: current_glass_payload(),
+            },
+        });
+    }
+
+    {
+        let initial_glass = current_glass_payload();
+        let _ = publish_glass_state(&initial_glass);
+        let probe_ui_weak = settings_win.as_weak();
+        std::thread::spawn(move || {
+            if let Ok(exe) = std::env::current_exe() {
+                let report = run_or_load_cached_probe(&exe, &TagsStore::app_data_dir());
+                let updated_payload = if let Ok(mut guard) = glass_state_lock().lock() {
+                    guard.capability = report.backend;
+                    guard.config = load_glass_config();
+                    let _ = publish_glass_state(&guard);
+                    Some(guard.clone())
+                } else {
+                    None
+                };
+                if let Some(payload) = updated_payload {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = probe_ui_weak.upgrade() {
+                            sync_glass_to_settings_ui(&ui, &payload);
+                        }
+                    });
+                }
+            }
         });
     }
 
@@ -230,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     settings_win.set_autostart_enabled(is_autostart_enabled());
     settings_win.set_quicklook_enabled(is_quicklook_enabled());
     sync_fx_to_settings_ui(&settings_win, &initial_fx);
+    sync_glass_to_settings_ui(&settings_win, &current_glass_payload());
 
     // QuickLook состояние текущего файла, хост нативного Office-превью, WebView2-хост и фоновый воркер
     office_export::prune_preview_cache_async();
@@ -691,11 +817,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let set_weak_hotkey = settings_win.as_weak();
         set_on_fx_hotkey(move || {
+            let fx = explorer_fx::get_config();
+            let updated_glass = if let Ok(mut guard) = glass_state_lock().lock() {
+                if glass_ui::reconcile_fx_toggle(&fx, &mut guard.config) {
+                    if guard.config.mode == ExplorerBackdropMode::Layered {
+                        guard.kill_switch = false;
+                    }
+                    let _ = save_glass_config(&guard.config);
+                    let _ = publish_glass_state(&guard);
+                    Some(guard.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let weak_inner = set_weak_hotkey.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak_inner.upgrade() {
-                    let cfg = explorer_fx::get_config();
-                    sync_fx_to_settings_ui(&ui, &cfg);
+                    sync_fx_to_settings_ui(&ui, &fx);
+                    if let Some(payload) = updated_glass {
+                        sync_glass_to_settings_ui(&ui, &payload);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let set_weak_kill = settings_win.as_weak();
+        set_on_glass_kill_hotkey(move || {
+            let payload = trigger_glass_kill_switch();
+            let weak_inner = set_weak_kill.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak_inner.upgrade() {
+                    sync_glass_to_settings_ui(&ui, &payload);
                 }
             });
         });
@@ -901,17 +1057,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    {
-        let set_weak_tab = settings_win.as_weak();
-        settings_win.on_tab_changed(move |tab| {
-            if tab == 3 {
-                if let Some(ui) = set_weak_tab.upgrade() {
-                    ui.set_autostart_enabled(is_autostart_enabled());
-                }
-            }
-        });
-    }
-
     settings_win.on_quicklook_toggled(|enabled| {
         set_quicklook_enabled(enabled);
     });
@@ -987,7 +1132,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     time_budget_ms: 0,
                     io_load: cfg.io_load,
                 });
+
+                let updated_glass = if let Ok(mut guard) = glass_state_lock().lock() {
+                    if glass_ui::reconcile_fx_toggle(&cfg, &mut guard.config) {
+                        if guard.config.mode == ExplorerBackdropMode::Layered {
+                            guard.kill_switch = false;
+                        }
+                        let _ = save_glass_config(&guard.config);
+                        let _ = publish_glass_state(&guard);
+                        Some(guard.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 explorer_fx::update_config(cfg);
+
+                if let Some(payload) = updated_glass {
+                    sync_glass_to_settings_ui(&ui, &payload);
+                }
             }
         });
     }
@@ -1031,6 +1196,268 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Управление Стеклом (DirectComposition, <16ms live IPC, пресеты и kill-switch)
+    let glass_save_timer = std::rc::Rc::new(slint::Timer::default());
+    let glass_tb_preview_timer = std::rc::Rc::new(slint::Timer::default());
+
+    {
+        let set_weak_tab = settings_win.as_weak();
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_tab_changed(move |tab| {
+            if let Some(ui) = set_weak_tab.upgrade() {
+                if tab == 3 {
+                    sync_glass_to_settings_ui(&ui, &current_glass_payload());
+                } else {
+                    clear_taskbar_preview(&ui, &tb_timer);
+                    if tab == 4 {
+                        ui.set_autostart_enabled(is_autostart_enabled());
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let set_weak_mode = settings_win.as_weak();
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_glass_mode_selected(move |mode_idx| {
+            let target = glass_ui::index_to_mode(mode_idx);
+            let mut fx = explorer_fx::get_config();
+            let (payload, fx_changed) = if let Ok(mut guard) = glass_state_lock().lock() {
+                guard.preview_taskbar_state = None;
+                if target == ExplorerBackdropMode::Glass {
+                    guard.kill_switch = false;
+                }
+                let fx_changed = glass_ui::reconcile_mode_selection(target, &mut guard.config, &mut fx);
+                if target == ExplorerBackdropMode::Glass {
+                    if fx_changed {
+                        explorer_fx::update_config(fx.clone());
+                    }
+                    let _ = save_glass_config(&guard.config);
+                    let _ = publish_glass_state(&guard);
+                } else {
+                    let _ = save_glass_config(&guard.config);
+                    let _ = publish_glass_state(&guard);
+                    if fx_changed {
+                        explorer_fx::update_config(fx.clone());
+                    }
+                }
+                (guard.clone(), fx_changed)
+            } else {
+                (current_glass_payload(), false)
+            };
+
+            tb_timer.stop();
+            if let Some(ui) = set_weak_mode.upgrade() {
+                ui.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+                if fx_changed {
+                    sync_fx_to_settings_ui(&ui, &fx);
+                }
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
+    {
+        let set_weak_cfg = settings_win.as_weak();
+        let save_timer = std::rc::Rc::clone(&glass_save_timer);
+        settings_win.on_glass_config_changed(move || {
+            if let Some(ui) = set_weak_cfg.upgrade() {
+                let payload = if let Ok(mut guard) = glass_state_lock().lock() {
+                    guard.config = read_glass_config_from_ui(&ui, &guard.config);
+                    let _ = publish_glass_state(&guard);
+                    guard.clone()
+                } else {
+                    current_glass_payload()
+                };
+                let _ = payload;
+                save_timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(250),
+                    move || {
+                        let cfg = current_glass_payload().config;
+                        let _ = save_glass_config(&cfg);
+                    },
+                );
+            }
+        });
+    }
+
+    {
+        let set_weak_tint_theme = settings_win.as_weak();
+        settings_win.on_glass_tint_theme_switched(move |_theme_idx| {
+            if let Some(ui) = set_weak_tint_theme.upgrade() {
+                sync_glass_to_settings_ui(&ui, &current_glass_payload());
+            }
+        });
+    }
+
+    {
+        let set_weak_hex = settings_win.as_weak();
+        settings_win.on_glass_tint_hex_applied(move |raw_hex| {
+            if let Some(ui) = set_weak_hex.upgrade() {
+                let theme_idx = ui.get_glass_tint_theme();
+                let payload = if let Some([r, g, b]) = glass_ui::parse_tint_hex(raw_hex.as_str()) {
+                    if let Ok(mut guard) = glass_state_lock().lock() {
+                        if theme_idx == 1 {
+                            guard.config.light_tint.r = r;
+                            guard.config.light_tint.g = g;
+                            guard.config.light_tint.b = b;
+                        } else {
+                            guard.config.dark_tint.r = r;
+                            guard.config.dark_tint.g = g;
+                            guard.config.dark_tint.b = b;
+                        }
+                        guard.config = guard.config.clamped();
+                        let _ = publish_glass_state(&guard);
+                        let _ = save_glass_config(&guard.config);
+                        guard.clone()
+                    } else {
+                        current_glass_payload()
+                    }
+                } else {
+                    current_glass_payload()
+                };
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
+    {
+        let set_weak_tb = settings_win.as_weak();
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_glass_taskbar_profile_switched(move |state_idx| {
+            if let Some(ui) = set_weak_tb.upgrade() {
+                sync_glass_to_settings_ui(&ui, &current_glass_payload());
+                schedule_taskbar_preview(&ui, state_idx, &tb_timer);
+            }
+        });
+    }
+
+    {
+        let set_weak_per_state = settings_win.as_weak();
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_glass_taskbar_per_state_toggled(move |enabled| {
+            tb_timer.stop();
+            let payload = if let Ok(mut guard) = glass_state_lock().lock() {
+                guard.config.taskbar.per_state_profiles = enabled;
+                guard.preview_taskbar_state = None;
+                let _ = publish_glass_state(&guard);
+                let _ = save_glass_config(&guard.config);
+                guard.clone()
+            } else {
+                current_glass_payload()
+            };
+            if let Some(ui) = set_weak_per_state.upgrade() {
+                ui.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
+    {
+        let set_weak_tb_cfg = settings_win.as_weak();
+        let save_timer = std::rc::Rc::clone(&glass_save_timer);
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_glass_taskbar_config_changed(move || {
+            if let Some(ui) = set_weak_tb_cfg.upgrade() {
+                let state_idx = ui.get_glass_taskbar_state_tab();
+                let is_per_state = if let Ok(mut guard) = glass_state_lock().lock() {
+                    guard.config = read_glass_config_from_ui(&ui, &guard.config);
+                    if guard.config.taskbar.per_state_profiles {
+                        guard.preview_taskbar_state = Some(state_idx.clamp(0, 3) as u8);
+                    } else {
+                        guard.preview_taskbar_state = None;
+                    }
+                    let _ = publish_glass_state(&guard);
+                    guard.config.taskbar.per_state_profiles
+                } else {
+                    false
+                };
+                if is_per_state {
+                    update_taskbar_preview_hint(&ui, state_idx);
+                    restart_taskbar_preview_timer(&ui, &tb_timer);
+                } else {
+                    tb_timer.stop();
+                    ui.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+                }
+                save_timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(250),
+                    move || {
+                        let cfg = current_glass_payload().config;
+                        let _ = save_glass_config(&cfg);
+                    },
+                );
+            }
+        });
+    }
+
+    {
+        let set_weak_preset = settings_win.as_weak();
+        settings_win.on_glass_preset_clicked(move |preset_idx| {
+            let mut fx = explorer_fx::get_config();
+            let (payload, fx_changed) = if let Ok(mut guard) = glass_state_lock().lock() {
+                glass_ui::apply_glass_preset(&mut guard.config, preset_idx);
+                guard.kill_switch = false;
+                let fx_changed = glass_ui::reconcile_mode_selection(
+                    ExplorerBackdropMode::Glass,
+                    &mut guard.config,
+                    &mut fx,
+                );
+                if fx_changed {
+                    explorer_fx::update_config(fx.clone());
+                }
+                let _ = save_glass_config(&guard.config);
+                let _ = publish_glass_state(&guard);
+                (guard.clone(), fx_changed)
+            } else {
+                (current_glass_payload(), false)
+            };
+
+            if let Some(ui) = set_weak_preset.upgrade() {
+                if fx_changed {
+                    sync_fx_to_settings_ui(&ui, &fx);
+                }
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
+    {
+        let set_weak_glass_reset = settings_win.as_weak();
+        settings_win.on_glass_reset_defaults_clicked(move || {
+            let payload = if let Ok(mut guard) = glass_state_lock().lock() {
+                let keep_mode = guard.config.mode;
+                guard.config = GlassConfig::default();
+                guard.config.mode = keep_mode;
+                guard.kill_switch = false;
+                let _ = save_glass_config(&guard.config);
+                let _ = publish_glass_state(&guard);
+                guard.clone()
+            } else {
+                current_glass_payload()
+            };
+
+            if let Some(ui) = set_weak_glass_reset.upgrade() {
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
+    {
+        let set_weak_kill_btn = settings_win.as_weak();
+        let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
+        settings_win.on_glass_kill_switch_clicked(move || {
+            tb_timer.stop();
+            let payload = trigger_glass_kill_switch();
+            if let Some(ui) = set_weak_kill_btn.upgrade() {
+                ui.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+                sync_glass_to_settings_ui(&ui, &payload);
+            }
+        });
+    }
+
     // 7. Действия системного трея
     let set_weak_tray = settings_win.as_weak();
     let ql_weak_tray = quicklook_win.as_weak();
@@ -1065,6 +1492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         refresh_tags_in_settings(&ui, &store);
                         ui.set_autostart_enabled(is_autostart_enabled());
                         sync_fx_to_settings_ui(&ui, &fx);
+                        sync_glass_to_settings_ui(&ui, &current_glass_payload());
                         ui.show().ok();
 
                         if let Ok(hwnd) = unsafe { FindWindowW(None, w!("Параметры ExplorerVision")) } {
@@ -1476,6 +1904,155 @@ fn sync_fx_to_settings_ui(ui: &SettingsWindow, cfg: &ExplorerFxConfig) {
 
     let hooks_status = hook_injector::get_native_hooks_status();
     ui.set_native_hooks_status_text(hooks_status.status_text.into());
+}
+
+const TASKBAR_PREVIEW_DEFAULT_HINT: &str =
+    "Выберите состояние — панель задач сразу покажет предпросмотр его настроек";
+
+fn taskbar_state_label(idx: i32) -> &'static str {
+    match idx {
+        1 => "Обычные окна",
+        2 => "Развёрнутое",
+        3 => "Пуск / Поиск",
+        _ => "Рабочий стол",
+    }
+}
+
+fn update_taskbar_preview_hint(ui: &SettingsWindow, state_idx: i32) {
+    let hint = format!(
+        "Предпросмотр: «{}» (автовозврат к автоопределению через 6 сек)",
+        taskbar_state_label(state_idx)
+    );
+    ui.set_glass_taskbar_preview_hint(hint.into());
+}
+
+fn restart_taskbar_preview_timer(ui: &SettingsWindow, timer: &std::rc::Rc<slint::Timer>) {
+    let weak = ui.as_weak();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_secs(6),
+        move || {
+            if let Ok(mut guard) = glass_state_lock().lock() {
+                if guard.preview_taskbar_state.is_some() {
+                    guard.preview_taskbar_state = None;
+                    let _ = publish_glass_state(&guard);
+                }
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+            }
+        },
+    );
+}
+
+fn schedule_taskbar_preview(
+    ui: &SettingsWindow,
+    state_idx: i32,
+    timer: &std::rc::Rc<slint::Timer>,
+) {
+    if let Ok(mut guard) = glass_state_lock().lock() {
+        guard.preview_taskbar_state = Some(state_idx.clamp(0, 3) as u8);
+        let _ = publish_glass_state(&guard);
+    }
+    update_taskbar_preview_hint(ui, state_idx);
+    restart_taskbar_preview_timer(ui, timer);
+}
+
+fn clear_taskbar_preview(ui: &SettingsWindow, timer: &std::rc::Rc<slint::Timer>) {
+    timer.stop();
+    if let Ok(mut guard) = glass_state_lock().lock() {
+        if guard.preview_taskbar_state.is_some() {
+            guard.preview_taskbar_state = None;
+            let _ = publish_glass_state(&guard);
+        }
+    }
+    ui.set_glass_taskbar_preview_hint(TASKBAR_PREVIEW_DEFAULT_HINT.into());
+}
+
+fn trigger_glass_kill_switch() -> GlassLivePayload {
+    if let Ok(mut guard) = glass_state_lock().lock() {
+        guard.kill_switch = true;
+        guard.preview_taskbar_state = None;
+        guard.config.mode = ExplorerBackdropMode::Off;
+        let _ = save_glass_config(&guard.config);
+        let _ = publish_glass_state(&guard);
+        guard.clone()
+    } else {
+        current_glass_payload()
+    }
+}
+
+fn sync_glass_to_settings_ui(ui: &SettingsWindow, payload: &GlassLivePayload) {
+    let cfg = payload.config.clamped();
+    ui.set_glass_mode(glass_ui::mode_to_index(cfg.mode));
+    ui.set_glass_kill_switch_active(payload.kill_switch);
+    let (badge, detail) = glass_ui::format_backend_status(&payload.capability, payload.kill_switch);
+    ui.set_glass_backend_badge(badge.into());
+    ui.set_glass_backend_detail(detail.into());
+
+    ui.set_glass_blur_radius(cfg.blur_radius.round() as i32);
+    ui.set_glass_saturation_pct((cfg.saturation * 100.0).round() as i32);
+    ui.set_glass_corner_radius(cfg.corner_radius.round() as i32);
+    ui.set_glass_noise_pattern(glass_ui::noise_to_index(cfg.noise_pattern));
+    ui.set_glass_noise_intensity_pct((cfg.noise_intensity * 100.0).round() as i32);
+    ui.set_glass_highlight_enabled(cfg.highlight_enabled);
+    ui.set_glass_highlight_opacity_pct((cfg.highlight_opacity * 100.0).round() as i32);
+
+    let tint = if ui.get_glass_tint_theme() == 1 {
+        cfg.light_tint
+    } else {
+        cfg.dark_tint
+    };
+    ui.set_glass_tint_hex(glass_ui::format_rgb_hex(tint.r, tint.g, tint.b).into());
+    ui.set_glass_tint_preview_color(slint::Color::from_rgb_u8(tint.r, tint.g, tint.b));
+    ui.set_glass_tint_opacity_pct((tint.opacity * 100.0).round() as i32);
+
+    ui.set_glass_taskbar_enabled(cfg.taskbar.enabled);
+    ui.set_glass_taskbar_per_state(cfg.taskbar.per_state_profiles);
+    ui.set_glass_taskbar_animation_ms(cfg.taskbar.animation_ms as i32);
+    let profile = if cfg.taskbar.per_state_profiles {
+        glass_ui::taskbar_profile_for_index(&cfg, ui.get_glass_taskbar_state_tab())
+    } else {
+        cfg.taskbar.normal
+    };
+    ui.set_glass_tb_blur_radius(profile.blur_radius.round() as i32);
+    ui.set_glass_tb_tint_opacity_pct((profile.tint_opacity * 100.0).round() as i32);
+    ui.set_glass_tb_noise_intensity_pct((profile.noise_intensity * 100.0).round() as i32);
+    ui.set_glass_tb_highlight_opacity_pct((profile.highlight_opacity * 100.0).round() as i32);
+}
+
+fn read_glass_config_from_ui(ui: &SettingsWindow, base: &GlassConfig) -> GlassConfig {
+    let mut cfg = base.clone();
+    cfg.blur_radius = ui.get_glass_blur_radius() as f32;
+    cfg.saturation = ui.get_glass_saturation_pct() as f32 / 100.0;
+    cfg.corner_radius = ui.get_glass_corner_radius() as f32;
+    cfg.noise_pattern = glass_ui::index_to_noise(ui.get_glass_noise_pattern());
+    cfg.noise_intensity = ui.get_glass_noise_intensity_pct() as f32 / 100.0;
+    cfg.highlight_enabled = ui.get_glass_highlight_enabled();
+    cfg.highlight_opacity = ui.get_glass_highlight_opacity_pct() as f32 / 100.0;
+
+    let tint_opacity = ui.get_glass_tint_opacity_pct() as f32 / 100.0;
+    if ui.get_glass_tint_theme() == 1 {
+        cfg.light_tint.opacity = tint_opacity;
+    } else {
+        cfg.dark_tint.opacity = tint_opacity;
+    }
+
+    cfg.taskbar.enabled = ui.get_glass_taskbar_enabled();
+    cfg.taskbar.per_state_profiles = ui.get_glass_taskbar_per_state();
+    cfg.taskbar.animation_ms = ui.get_glass_taskbar_animation_ms().max(0) as u32;
+    let tb_idx = ui.get_glass_taskbar_state_tab();
+    let profile = if cfg.taskbar.per_state_profiles {
+        glass_ui::taskbar_profile_mut(&mut cfg, tb_idx)
+    } else {
+        &mut cfg.taskbar.normal
+    };
+    profile.blur_radius = ui.get_glass_tb_blur_radius() as f32;
+    profile.tint_opacity = ui.get_glass_tb_tint_opacity_pct() as f32 / 100.0;
+    profile.noise_intensity = ui.get_glass_tb_noise_intensity_pct() as f32 / 100.0;
+    profile.highlight_opacity = ui.get_glass_tb_highlight_opacity_pct() as f32 / 100.0;
+
+    cfg.clamped()
 }
 
 fn refresh_folders_in_settings(

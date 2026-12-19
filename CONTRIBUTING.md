@@ -1,4 +1,4 @@
-# Участие в разработке ExplorerTags
+# Участие в разработке ExplorerVision
 
 Спасибо за интерес к проекту! Ниже собраны основные требования и правила сборки для комфортной работы с кодовой базой.
 
@@ -10,6 +10,9 @@
 
 ## Структура workspace
 
+* `crates/explorer-glass-dwm` — зондирование возможностей DWM и ординалов Win10/Win11.
+* `crates/explorer-glass-core` — пайплайн DirectComposition (размытие, Blue Noise, тонировка, скругление углов и рамки).
+* `crates/explorer-glass-sandbox` — изолированная песочница тестирования стекла вне `explorer.exe`.
 * `crates/explorer-tags-core` — ядро: `desktop.ini`, NTFS File ID, кэш и движок подсчёта размеров папок, IPC-брокер, резолвер PDB-символов, тема.
 * `crates/explorer-tags-shell` — COM In-Process DLL (`ExplorerTags.dll`) и внутрипроцессные хуки Проводника (`MinHook`).
 * `crates/explorer-tags-ui` — окно настройки цвета, иконок и тегов папки (`ExplorerTagsUI.exe`, Slint).

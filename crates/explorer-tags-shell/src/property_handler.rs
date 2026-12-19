@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::RwLock;
 use explorer_tags_core::guids::{PKEY_EXPLORER_TAGS_PROJECT_TAG, PKEY_KEYWORDS};
-use explorer_tags_core::{parse_tag_list, read_item_tags};
+use explorer_tags_core::read_item_tags;
 use windows::core::{implement, PCWSTR, Result};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, STG_E_ACCESSDENIED};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -155,6 +155,7 @@ impl IPropertyStore_Impl for PropertyHandler_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use explorer_tags_core::parse_tag_list;
 
     #[test]
     fn test_build_multi_tag_vector_propvariant() {

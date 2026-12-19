@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SPACE,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -45,6 +45,7 @@ static ON_CLOSE: Mutex<Option<CloseCallback>> = Mutex::new(None);
 
 type FxHotkeyCallback = Box<dyn Fn() + Send + Sync + 'static>;
 static ON_FX_HOTKEY: Mutex<Option<FxHotkeyCallback>> = Mutex::new(None);
+static ON_GLASS_KILL_HOTKEY: Mutex<Option<FxHotkeyCallback>> = Mutex::new(None);
 
 enum SelectionCmd {
     ToggleSpace,
@@ -196,6 +197,14 @@ where
     *lock = Some(Box::new(callback));
 }
 
+pub fn set_on_glass_kill_hotkey<F>(callback: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let mut lock = ON_GLASS_KILL_HOTKEY.lock().unwrap();
+    *lock = Some(Box::new(callback));
+}
+
 pub fn start_keyboard_hook() -> Result<(), String> {
     // Заранее прогреваем постоянный STA-поток выбора, чтобы первое нажатие Space было мгновенным
     let _ = selection_worker();
@@ -328,26 +337,43 @@ unsafe extern "system" fn ll_keyboard_proc(
     if ncode >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         let kbd = *(lparam.0 as *const KBDLLHOOKSTRUCT);
 
+        let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+        let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+        let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+
+        // Аварийное отключение стекла: Ctrl+Alt+Shift+G (работает всегда)
+        if ctrl && alt && shift && kbd.vkCode == 0x47 {
+            std::thread::spawn(|| {
+                if let Ok(lock) = ON_GLASS_KILL_HOTKEY.lock() {
+                    if let Some(cb) = lock.as_ref() {
+                        cb();
+                    }
+                }
+            });
+            return LRESULT(1);
+        }
+
         // Глобальные горячие клавиши Вида Проводника: Ctrl+Alt+B и Ctrl+Alt+T
-        if explorer_fx::is_hotkeys_enabled() {
-            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
-            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-            if ctrl && alt && (kbd.vkCode == 0x42 || kbd.vkCode == 0x54) {
-                let vk = kbd.vkCode;
-                std::thread::spawn(move || {
-                    if vk == 0x42 {
-                        explorer_fx::cycle_border_mode();
-                    } else {
-                        explorer_fx::toggle_opacity();
+        if explorer_fx::is_hotkeys_enabled()
+            && ctrl
+            && alt
+            && !shift
+            && (kbd.vkCode == 0x42 || kbd.vkCode == 0x54)
+        {
+            let vk = kbd.vkCode;
+            std::thread::spawn(move || {
+                if vk == 0x42 {
+                    explorer_fx::cycle_border_mode();
+                } else {
+                    explorer_fx::toggle_opacity();
+                }
+                if let Ok(lock) = ON_FX_HOTKEY.lock() {
+                    if let Some(cb) = lock.as_ref() {
+                        cb();
                     }
-                    if let Ok(lock) = ON_FX_HOTKEY.lock() {
-                        if let Some(cb) = lock.as_ref() {
-                            cb();
-                        }
-                    }
-                });
-                return LRESULT(1);
-            }
+                }
+            });
+            return LRESULT(1);
         }
 
         if msg == WM_KEYDOWN && is_quicklook_enabled() {

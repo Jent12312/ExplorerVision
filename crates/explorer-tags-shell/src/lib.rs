@@ -1,11 +1,20 @@
 #![allow(non_snake_case)]
 
 pub mod class_factory;
+pub mod explorer_glass;
 pub mod explorer_hooks;
+pub mod gdi_alpha;
+pub mod glass_diag;
+pub mod iat_hook;
 pub mod menu_command;
+pub mod panel_glass;
 pub mod property_handler;
 pub mod registration;
+pub mod safety;
+pub mod scrollbar_glass;
 pub mod tag_overlay_store;
+pub mod taskbar_glass;
+pub mod titlebar_glass;
 pub mod visual_hooks;
 
 pub use explorer_hooks::ExplorerTagsStartHooks;

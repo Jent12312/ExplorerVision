@@ -142,6 +142,9 @@ component OpacitySlider inherits VerticalLayout {
     in-out property <int> value: 92;
     in property <int> minimum: 30;
     in property <int> maximum: 100;
+    in property <string> unit: "%";
+    in property <int> step: 5;
+    in property <length> value-width: 44px;
     in property <bool> dark-mode: true;
     in property <color> accent: #8b5cf6;
     callback value-edited(int);
@@ -172,7 +175,7 @@ component OpacitySlider inherits VerticalLayout {
 
                 touch-dec := TouchArea {
                     clicked => {
-                        root.value = max(root.minimum, root.value - 5);
+                        root.value = max(root.minimum, root.value - root.step);
                         root.value-edited(root.value);
                     }
                 }
@@ -187,10 +190,10 @@ component OpacitySlider inherits VerticalLayout {
             }
 
             Text {
-                text: root.value + "%";
+                text: root.value + root.unit;
                 font-size: 12px;
                 font-weight: 600;
-                width: 38px;
+                width: root.value-width;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 color: root.dark-mode ? #ffffff : #09090b;
@@ -206,7 +209,7 @@ component OpacitySlider inherits VerticalLayout {
 
                 touch-inc := TouchArea {
                     clicked => {
-                        root.value = min(root.maximum, root.value + 5);
+                        root.value = min(root.maximum, root.value + root.step);
                         root.value-edited(root.value);
                     }
                 }
@@ -270,14 +273,14 @@ component OpacitySlider inherits VerticalLayout {
 }
 
 // -------------------------------------------------------------
-// Окно Настроек ExplorerTags
+// Окно Настроек ExplorerVision
 // -------------------------------------------------------------
 export component SettingsWindow inherits Window {
     title: "Параметры ExplorerVision";
     icon: @image-url("../../../assets/brand/logo-256.png");
-    preferred-width: 780px;
+    preferred-width: 840px;
     preferred-height: 580px;
-    min-width: 640px;
+    min-width: 680px;
     min-height: 460px;
     default-font-family: "Segoe UI Variable, Segoe UI, sans-serif";
 
@@ -295,7 +298,7 @@ export component SettingsWindow inherits Window {
     property <color> text-secondary: dark-mode ? #d4d4d8 : #3f3f46;
     property <color> text-muted: dark-mode ? #8e8e98 : #71717a;
 
-    in-out property <int> active-tab: 0; // 0: Папки, 1: Теги, 2: Вид Проводника, 3: Настройки, 4: Генератор
+    in-out property <int> active-tab: 0; // 0: Объекты, 1: Теги, 2: Вид Проводника, 3: Стекло, 4: Настройки, 5: Палитра
     in property <[FolderEntry]> folders-list: [];
     in property <[string]> tags-list: [];
     in property <[TagEntryItem]> tag-entries: [];
@@ -326,6 +329,32 @@ export component SettingsWindow inherits Window {
     in-out property <string> everything-status-text: "Проверка Everything...";
     in-out property <string> native-hooks-status-text: "Подготовка встроенных перехватов...";
 
+    // Стекло DirectComposition (Этап 4)
+    in-out property <int> glass-mode: 0;
+    in-out property <string> glass-backend-badge: "Проверка...";
+    in-out property <string> glass-backend-detail: "Определение возможностей композитора Windows...";
+    in-out property <bool> glass-kill-switch-active: false;
+    in-out property <int> glass-blur-radius: 28;
+    in-out property <int> glass-saturation-pct: 135;
+    in-out property <int> glass-corner-radius: 8;
+    in-out property <int> glass-noise-pattern: 0;
+    in-out property <int> glass-noise-intensity-pct: 14;
+    in-out property <bool> glass-highlight-enabled: true;
+    in-out property <int> glass-highlight-opacity-pct: 16;
+    in-out property <int> glass-tint-theme: 0;
+    in-out property <string> glass-tint-hex: "101218";
+    in-out property <color> glass-tint-preview-color: #101218;
+    in-out property <int> glass-tint-opacity-pct: 48;
+    in-out property <bool> glass-taskbar-enabled: true;
+    in-out property <bool> glass-taskbar-per-state: false;
+    in-out property <int> glass-taskbar-animation-ms: 150;
+    in-out property <int> glass-taskbar-state-tab: 0;
+    in-out property <string> glass-taskbar-preview-hint: "Выберите состояние — панель задач сразу покажет предпросмотр его настроек";
+    in-out property <int> glass-tb-blur-radius: 18;
+    in-out property <int> glass-tb-tint-opacity-pct: 22;
+    in-out property <int> glass-tb-noise-intensity-pct: 5;
+    in-out property <int> glass-tb-highlight-opacity-pct: 14;
+
     callback tab-changed(int);
     callback open-folder-clicked(string);
     callback untag-folder-clicked(string);
@@ -342,6 +371,16 @@ export component SettingsWindow inherits Window {
     callback clear-size-cache-clicked();
     callback attach-explorer-hooks-clicked();
     callback reset-fx-defaults-clicked();
+    callback glass-mode-selected(int);
+    callback glass-config-changed();
+    callback glass-tint-theme-switched(int);
+    callback glass-tint-hex-applied(string);
+    callback glass-taskbar-profile-switched(int);
+    callback glass-taskbar-per-state-toggled(bool);
+    callback glass-taskbar-config-changed();
+    callback glass-preset-clicked(int);
+    callback glass-reset-defaults-clicked();
+    callback glass-kill-switch-clicked();
 
     VerticalLayout {
         padding: 16px;
@@ -356,7 +395,7 @@ export component SettingsWindow inherits Window {
                 spacing: 6px;
                 alignment: start;
 
-                for tab[i] in ["Объекты", "Теги", "Вид Проводника", "Настройки", "Палитра"] : Rectangle {
+                for tab[i] in ["Объекты", "Теги", "Вид Проводника", "Стекло", "Настройки", "Палитра"] : Rectangle {
                     height: 32px;
                     border-radius: 6px;
                     background: active-tab == i ? (dark-mode ? #2b2b31 : #ffffff) : (touch-tab.has-hover ? (dark-mode ? #232328 : #e4e4e7) : transparent);
@@ -418,7 +457,7 @@ export component SettingsWindow inherits Window {
                         alignment: center;
 
                         Text {
-                            text: "v2.1.0";
+                            text: "v2.2.0";
                             font-size: 11px;
                             font-weight: 500;
                             color: text-muted;
@@ -1149,8 +1188,613 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Вкладка 3: Настройки системы
-        if active-tab == 3 : VerticalLayout {
+        // Вкладка 3: Стекло (DirectComposition)
+        if active-tab == 3 : ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                padding-right: 6px;
+                spacing: 12px;
+
+                // Секция 1: Режим фона и бэкенд композитинга
+                Rectangle {
+                    background: bg-panel;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Режим фона Проводника";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 5px;
+                                background: transparent;
+                                border-width: 1px;
+                                border-color: glass-kill-switch-active ? #ef4444 : border-card;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: glass-backend-badge;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        color: glass-kill-switch-active ? #f87171 : text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            FluentButton {
+                                text: "Выкл";
+                                selected: glass-mode == 0;
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => {
+                                    glass-mode = 0;
+                                    glass-mode-selected(0);
+                                }
+                            }
+
+                            FluentButton {
+                                text: "Прозрачность";
+                                selected: glass-mode == 1;
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => {
+                                    glass-mode = 1;
+                                    glass-mode-selected(1);
+                                }
+                            }
+
+                            FluentButton {
+                                text: "Стекло (DirectComposition)";
+                                selected: glass-mode == 2;
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => {
+                                    glass-mode = 2;
+                                    glass-mode-selected(2);
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: glass-backend-detail;
+                            font-size: 11px;
+                            color: text-muted;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: "Пресеты:";
+                                font-size: 12px;
+                                color: text-secondary;
+                                vertical-alignment: center;
+                            }
+
+                            FluentButton {
+                                text: "Тёмный матовый";
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-preset-clicked(0); }
+                            }
+
+                            FluentButton {
+                                text: "Светлый чистый";
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-preset-clicked(1); }
+                            }
+
+                            FluentButton {
+                                text: "Кристальный";
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-preset-clicked(2); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+
+                            FluentButton {
+                                text: "Сбросить по умолчанию";
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-reset-defaults-clicked(); }
+                            }
+
+                            FluentButton {
+                                text: "Аварийно отключить (Ctrl+Alt+Shift+G)";
+                                destructive: true;
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-kill-switch-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                // Секция 2: Оптика стекла и геометрия
+                Rectangle {
+                    background: bg-panel;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Оптика стекла и геометрия";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: text-primary;
+                        }
+
+                        OpacitySlider {
+                            label: "Радиус размытия:";
+                            value <=> glass-blur-radius;
+                            minimum: 0;
+                            maximum: 60;
+                            unit: " px";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+
+                        OpacitySlider {
+                            label: "Насыщенность фона:";
+                            value <=> glass-saturation-pct;
+                            minimum: 0;
+                            maximum: 200;
+                            unit: "%";
+                            step: 5;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+
+                        OpacitySlider {
+                            label: "Скругление углов окна:";
+                            value <=> glass-corner-radius;
+                            minimum: 0;
+                            maximum: 24;
+                            unit: " px";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            Text {
+                                text: "Текстура стекла:";
+                                font-size: 12px;
+                                color: text-secondary;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                FluentButton {
+                                    text: "Мелкий песок";
+                                    selected: glass-noise-pattern == 0;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-noise-pattern = 0;
+                                        glass-config-changed();
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Крупный мат";
+                                    selected: glass-noise-pattern == 1;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-noise-pattern = 1;
+                                        glass-config-changed();
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Морозное стекло";
+                                    selected: glass-noise-pattern == 2;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-noise-pattern = 2;
+                                        glass-config-changed();
+                                    }
+                                }
+                            }
+                        }
+
+                        OpacitySlider {
+                            label: "Интенсивность текстуры шума:";
+                            value <=> glass-noise-intensity-pct;
+                            minimum: 0;
+                            maximum: 60;
+                            unit: "%";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+
+                        ToggleSwitch {
+                            text: "Верхний блик кромки (1 px)";
+                            checked <=> glass-highlight-enabled;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            toggled(val) => { glass-config-changed(); }
+                        }
+
+                        if glass-highlight-enabled : OpacitySlider {
+                            label: "Яркость блика:";
+                            value <=> glass-highlight-opacity-pct;
+                            minimum: 0;
+                            maximum: 50;
+                            unit: "%";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+                    }
+                }
+
+                // Секция 3: Тонировка по теме (Тёмная / Светлая)
+                Rectangle {
+                    background: bg-panel;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Тонировка по теме Windows";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                FluentButton {
+                                    text: "Тёмная тема";
+                                    selected: glass-tint-theme == 0;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-tint-theme = 0;
+                                        glass-tint-theme-switched(0);
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Светлая тема";
+                                    selected: glass-tint-theme == 1;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-tint-theme = 1;
+                                        glass-tint-theme-switched(1);
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: glass-tint-preview-color;
+                                border-width: 1px;
+                                border-color: border-card;
+                            }
+
+                            Text {
+                                text: "HEX #";
+                                font-size: 12px;
+                                color: text-secondary;
+                                vertical-alignment: center;
+                            }
+
+                            LineEdit {
+                                text <=> glass-tint-hex;
+                                width: 96px;
+                                height: 30px;
+                                accepted(val) => { glass-tint-hex-applied(val); }
+                            }
+
+                            FluentButton {
+                                text: "Применить";
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                clicked => { glass-tint-hex-applied(glass-tint-hex); }
+                            }
+
+                            // Быстрые образцы цвета под выбранную тему
+                            if glass-tint-theme == 0 : HorizontalLayout {
+                                spacing: 6px;
+
+                                for swatch in [
+                                    { hex: "101218", col: #101218 },
+                                    { hex: "141923", col: #141923 },
+                                    { hex: "1B1626", col: #1b1626 },
+                                    { hex: "121C1A", col: #121c1a },
+                                ] : Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    y: 2px;
+                                    border-radius: 5px;
+                                    background: swatch.col;
+                                    border-width: 1px;
+                                    border-color: glass-tint-hex == swatch.hex ? accent-color : border-card;
+
+                                    TouchArea {
+                                        clicked => { glass-tint-hex-applied(swatch.hex); }
+                                    }
+                                }
+                            }
+
+                            if glass-tint-theme == 1 : HorizontalLayout {
+                                spacing: 6px;
+
+                                for swatch in [
+                                    { hex: "F4F6FA", col: #f4f6fa },
+                                    { hex: "EEF3FB", col: #eef3fb },
+                                    { hex: "F7F2FA", col: #f7f2fa },
+                                    { hex: "F2F6F4", col: #f2f6f4 },
+                                ] : Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    y: 2px;
+                                    border-radius: 5px;
+                                    background: swatch.col;
+                                    border-width: 1px;
+                                    border-color: glass-tint-hex == swatch.hex ? accent-color : border-card;
+
+                                    TouchArea {
+                                        clicked => { glass-tint-hex-applied(swatch.hex); }
+                                    }
+                                }
+                            }
+                        }
+
+                        OpacitySlider {
+                            label: "Плотность тонировки:";
+                            value <=> glass-tint-opacity-pct;
+                            minimum: 0;
+                            maximum: 95;
+                            unit: "%";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-config-changed(); }
+                        }
+                    }
+                }
+
+                // Секция 4: Панель задач (4 состояния)
+                Rectangle {
+                    background: bg-panel;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Стекло на панели задач";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: text-primary;
+                        }
+
+                        ToggleSwitch {
+                            text: "Включить стекло на основной и дополнительных панелях задач";
+                            checked <=> glass-taskbar-enabled;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            toggled(val) => { glass-config-changed(); }
+                        }
+
+                        ToggleSwitch {
+                            text: "Раздельные профили по состояниям (Рабочий стол / Окна / Развёрнутое / Пуск)";
+                            checked <=> glass-taskbar-per-state;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            toggled(val) => { glass-taskbar-per-state-toggled(val); }
+                        }
+
+                        if glass-taskbar-per-state : VerticalLayout {
+                            spacing: 10px;
+
+                            OpacitySlider {
+                                label: "Длительность анимации переходов:";
+                                value <=> glass-taskbar-animation-ms;
+                                minimum: 0;
+                                maximum: 600;
+                                unit: " мс";
+                                step: 25;
+                                value-width: 58px;
+                                dark-mode: dark-mode;
+                                accent: accent-color;
+                                value-edited(v) => { glass-config-changed(); }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                FluentButton {
+                                    text: "Рабочий стол";
+                                    selected: glass-taskbar-state-tab == 0;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-taskbar-state-tab = 0;
+                                        glass-taskbar-profile-switched(0);
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Обычные окна";
+                                    selected: glass-taskbar-state-tab == 1;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-taskbar-state-tab = 1;
+                                        glass-taskbar-profile-switched(1);
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Развёрнутое";
+                                    selected: glass-taskbar-state-tab == 2;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-taskbar-state-tab = 2;
+                                        glass-taskbar-profile-switched(2);
+                                    }
+                                }
+
+                                FluentButton {
+                                    text: "Пуск / Поиск";
+                                    selected: glass-taskbar-state-tab == 3;
+                                    dark-mode: dark-mode;
+                                    accent: accent-color;
+                                    clicked => {
+                                        glass-taskbar-state-tab = 3;
+                                        glass-taskbar-profile-switched(3);
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: glass-taskbar-preview-hint;
+                                font-size: 11px;
+                                color: text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        OpacitySlider {
+                            label: "Размытие панели задач:";
+                            value <=> glass-tb-blur-radius;
+                            minimum: 0;
+                            maximum: 60;
+                            unit: " px";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-taskbar-config-changed(); }
+                        }
+
+                        OpacitySlider {
+                            label: "Плотность тонировки панели:";
+                            value <=> glass-tb-tint-opacity-pct;
+                            minimum: 0;
+                            maximum: 95;
+                            unit: "%";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-taskbar-config-changed(); }
+                        }
+
+                        OpacitySlider {
+                            label: "Текстура шума панели:";
+                            value <=> glass-tb-noise-intensity-pct;
+                            minimum: 0;
+                            maximum: 25;
+                            unit: "%";
+                            step: 1;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-taskbar-config-changed(); }
+                        }
+
+                        OpacitySlider {
+                            label: "Яркость блика кромки (1 px):";
+                            value <=> glass-tb-highlight-opacity-pct;
+                            minimum: 0;
+                            maximum: 50;
+                            unit: "%";
+                            step: 2;
+                            value-width: 52px;
+                            dark-mode: dark-mode;
+                            accent: accent-color;
+                            value-edited(v) => { glass-taskbar-config-changed(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Вкладка 4: Настройки системы
+        if active-tab == 4 : VerticalLayout {
             spacing: 16px;
             padding: 10px;
             vertical-stretch: 1;
@@ -1248,8 +1892,8 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Вкладка 4: Палитра и генератор цветов
-        if active-tab == 4 : VerticalLayout {
+        // Вкладка 5: Палитра и генератор цветов
+        if active-tab == 5 : VerticalLayout {
             spacing: 14px;
             padding: 10px;
             vertical-stretch: 1;

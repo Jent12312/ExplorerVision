@@ -1,0 +1,32 @@
+pub mod backdrop;
+pub mod caption_overlay;
+pub mod config;
+pub mod geometry;
+pub mod graphics;
+pub mod noise;
+pub mod surface;
+pub mod wallpaper;
+
+pub use backdrop::{
+    create_backdrop_provider, BackdropProvider, FrostedFallbackBackdrop, Win10SharedVisualBackdrop,
+    Win11HostBackdrop,
+};
+pub use caption_overlay::{
+    compute_caption_layout, CaptionButton, CaptionButtonsOverlay, CaptionLayout,
+};
+pub use config::{
+    ExplorerBackdropMode, ExplorerGlassAreas, GlassConfig, HighlightEdge, NoisePattern,
+    SurfaceStyle, TaskbarGlassConfig, TaskbarStateProfile, TaskbarVisualState, TintSpec,
+};
+pub use geometry::{
+    build_exclude_list, clamp_roi_clip, collect_above_visible_hwnds, compute_backdrop_offset,
+    compute_below_window_signature, compute_local_frame_rgn_rect, effective_corner_radius_px,
+    noise_surface_bucket,
+};
+pub use graphics::{is_device_lost, GlassError, GlassGraphicsContext};
+pub use noise::{generate_blue_noise_tile, NoiseTile};
+pub use surface::{
+    disable_target_per_pixel_alpha, enable_target_per_pixel_alpha, enable_taskbar_transparent_accent,
+    restore_taskbar_native_accent, GlassSurface, TargetTransparencyMode,
+};
+pub use wallpaper::CachedWallpaper;

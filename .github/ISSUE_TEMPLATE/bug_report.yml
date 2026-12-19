@@ -5,7 +5,7 @@ labels: ["bug"]
 body:
   - type: markdown
     attributes:
-      value: Спасибо, что помогаете сделать **ExplorerTags** стабильнее! Пожалуйста, заполните поля ниже.
+      value: Спасибо, что помогаете сделать **ExplorerVision** стабильнее! Пожалуйста, заполните поля ниже.
   - type: input
     id: os_version
     attributes:
@@ -17,8 +17,8 @@ body:
   - type: input
     id: app_version
     attributes:
-      label: Версия ExplorerTags
-      placeholder: "v2.0.0"
+      label: Версия ExplorerVision
+      placeholder: "v2.2.0"
     validations:
       required: true
   - type: textarea

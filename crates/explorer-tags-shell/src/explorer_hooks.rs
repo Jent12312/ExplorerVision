@@ -220,6 +220,8 @@ fn resolve_storage_offsets_with_wait() -> Option<StorageSymbolOffsets> {
 }
 
 fn hook_worker_main() {
+    crate::safety::install_shell_panic_hook();
+
     if refresh_live_fx_once().is_none() {
         let _ = load_fx_from_disk_fallback();
     }
@@ -231,11 +233,15 @@ fn hook_worker_main() {
         }
         install_propsys_formatting_hooks();
         crate::visual_hooks::install_visual_hooks();
+        crate::gdi_alpha::install_gdi_alpha_hooks();
+        crate::explorer_glass::install_explorer_glass_hooks();
+        crate::taskbar_glass::install_taskbar_glass_hooks();
         let _ = MinHook::enable_all_hooks();
     }
 
     HOOKS_INSTALLED.store(true, Ordering::SeqCst);
     crate::visual_hooks::refresh_all_explorer_windows();
+    crate::explorer_glass::start_glass_watcher_thread();
 
     let mut last_snap = live_fx_snapshot();
     loop {

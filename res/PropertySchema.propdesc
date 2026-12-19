@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <schema xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://schemas.microsoft.com/windows/2006/propertydescription">
-  <propertyDescriptionList publisher="ExplorerTags" product="ExplorerTags">
+  <propertyDescriptionList publisher="ExplorerTags" product="ExplorerVision">
     
     <!-- Наше кастомное свойство: Тег проекта -->
     <propertyDescription name="ExplorerTags.ProjectTag" formatID="{B2D3E4F5-6666-7777-9999-A1B2C3D4E5F6}" propID="100">

@@ -206,12 +206,14 @@
     </text>
 
     <text x="424" y="530" font-size="21" font-weight="500">
-      <tspan fill="#94A3B8">Цветные папки </tspan>
+      <tspan fill="#94A3B8">Стекло </tspan>
       <tspan fill="#38BDF8">/</tspan>
-      <tspan fill="#94A3B8"> Теги </tspan>
+      <tspan fill="#94A3B8"> Цветные папки </tspan>
       <tspan fill="#A855F7">/</tspan>
-      <tspan fill="#94A3B8"> Размеры папок </tspan>
+      <tspan fill="#94A3B8"> Теги </tspan>
       <tspan fill="#38BDF8">/</tspan>
+      <tspan fill="#94A3B8"> Размеры папок </tspan>
+      <tspan fill="#A855F7">/</tspan>
       <tspan fill="#94A3B8"> Быстрый просмотр</tspan>
     </text>
   </g>

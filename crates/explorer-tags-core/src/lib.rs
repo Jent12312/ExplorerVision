@@ -2,6 +2,7 @@ pub mod desktop_ini;
 pub mod file_id;
 pub mod folder_size;
 pub mod folder_size_cache;
+pub mod glass_ipc;
 pub mod guids;
 pub mod icon_tint;
 pub mod ipc_broker;
@@ -30,6 +31,11 @@ pub use folder_size_cache::{
 };
 pub use guids::*;
 pub use icon_tint::{get_or_create_tinted_icon, tint_ico_bytes};
+pub use glass_ipc::{
+    glass_config_path, load_glass_config, publish_glass_state, read_glass_shm_snapshot,
+    save_glass_config, wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GLASS_EVENT_NAME,
+    GLASS_SHM_NAME,
+};
 pub use ipc_broker::{
     send_broker_request, start_broker_server, BrokerRequest, BrokerResponse, ExplorerFxSnapshot,
     BROKER_PIPE_NAME,

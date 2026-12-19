@@ -6,8 +6,8 @@ use minhook::MinHook;
 use windows::core::{w, HRESULT, PCSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, RedrawWindow, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RDW_ALLCHILDREN,
+    CreateCompatibleDC, CreateDIBSection, PatBlt, RedrawWindow, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLACKNESS, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RDW_ALLCHILDREN,
     RDW_INVALIDATE,
 };
 use windows::Win32::System::LibraryLoader::{
@@ -17,6 +17,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows::Win32::UI::Controls::{DTBGOPTS, HTHEME};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow, GetWindowThreadProcessId,
     IsWindow, GA_PARENT,
@@ -295,6 +296,195 @@ unsafe fn should_suppress_focus_border(h_theme: HTHEME, i_part_id: i32, i_state_
     String::from_utf16_lossy(&buf[..nul]).eq_ignore_ascii_case("ItemsView")
 }
 
+unsafe fn handle_glass_theme_bg(
+    h_theme: HTHEME,
+    hdc: HDC,
+    i_part_id: i32,
+    i_state_id: i32,
+    p_rect: *const RECT,
+    p_clip: *const RECT,
+) -> Option<HRESULT> {
+    if !crate::explorer_glass::is_dc_under_active_glass(hdc) || p_rect.is_null() {
+        return None;
+    }
+
+    let get_cls_addr = FN_GET_THEME_CLASS.load(Ordering::Relaxed);
+    if get_cls_addr == 0 {
+        return None;
+    }
+    let get_cls: GetThemeClassFn = std::mem::transmute(get_cls_addr);
+    let mut buf = [0u16; 128];
+    if get_cls(h_theme, buf.as_mut_ptr(), buf.len() as i32).is_err() {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let full_cls = String::from_utf16_lossy(&buf[..nul]);
+    let cls = full_cls.rsplit("::").next().unwrap_or(&full_cls);
+    let areas = crate::explorer_glass::current_glass_areas();
+    let is_dark = is_windows_apps_dark();
+    let rc = *p_rect;
+    let clip_opt = (!p_clip.is_null()).then(|| *p_clip);
+
+    let mut handled = false;
+
+    if cls.eq_ignore_ascii_case("Menu") || cls.eq_ignore_ascii_case("Tooltip") {
+        handled = false;
+    } else if cls.eq_ignore_ascii_case("Progress") {
+        if areas.address_bar {
+            let hwnd = windows::Win32::Graphics::Gdi::WindowFromDC(hdc);
+            let is_addr_progress = if !hwnd.0.is_null() {
+                let mut buf_cls = [0u16; 64];
+                let n1 = GetClassNameW(hwnd, &mut buf_cls);
+                let c1 = if n1 > 0 {
+                    String::from_utf16_lossy(&buf_cls[..n1 as usize])
+                } else {
+                    String::new()
+                };
+                if c1 == "msctls_progress32" {
+                    true
+                } else if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd)
+                {
+                    let n2 = GetClassNameW(parent, &mut buf_cls);
+                    n2 > 0 && String::from_utf16_lossy(&buf_cls[..n2 as usize]) == "Address Band Root"
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_addr_progress {
+                if matches!(i_part_id, 1 | 2 | 11 | 12) {
+                    erase_rect_transparent(hdc, p_rect, p_clip);
+                    handled = true;
+                } else if matches!(i_part_id, 3..=8) {
+                    erase_rect_transparent(hdc, p_rect, p_clip);
+                    crate::panel_glass::draw_glass_hover_fill(hdc, rc, false, is_dark);
+                    handled = true;
+                }
+            }
+        }
+    } else if cls.eq_ignore_ascii_case("ScrollBar") {
+        if areas.scrollbars {
+            let hwnd = windows::Win32::Graphics::Gdi::WindowFromDC(hdc);
+            let dpi = if !hwnd.0.is_null() {
+                let d = GetDpiForWindow(hwnd);
+                if d == 0 { 96 } else { d }
+            } else {
+                96
+            };
+            handled = crate::scrollbar_glass::draw_glass_scrollbar_part(
+                hdc, i_part_id, i_state_id, rc, clip_opt, dpi, is_dark,
+            );
+        }
+    } else if cls.eq_ignore_ascii_case("Header") {
+        if areas.items_view {
+            if i_part_id == 0 {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                handled = true;
+            } else if matches!(i_part_id, 1..=3) {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                if matches!(i_state_id, 2 | 3 | 5 | 6) {
+                    let pressed = matches!(i_state_id, 3 | 6);
+                    crate::panel_glass::draw_glass_hover_fill(hdc, rc, pressed, is_dark);
+                }
+                crate::panel_glass::draw_glass_divider(hdc, rc, true, is_dark);
+                handled = true;
+            }
+        }
+    } else if cls.eq_ignore_ascii_case("AddressBand") || cls.eq_ignore_ascii_case("SearchBox") {
+        if areas.address_bar {
+            if i_part_id == 0 {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                handled = true;
+            } else if i_part_id == 1 {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                let focused = matches!(i_state_id, 3 | 4);
+                let hovered = i_state_id == 2;
+                crate::panel_glass::draw_glass_input_border(hdc, rc, focused, hovered, is_dark);
+                handled = true;
+            }
+        }
+    } else if cls.eq_ignore_ascii_case("ReBar")
+        || cls.eq_ignore_ascii_case("Rebar")
+        || cls.eq_ignore_ascii_case("TravelBand")
+        || cls.eq_ignore_ascii_case("BreadcrumbBar")
+    {
+        if (areas.address_bar || areas.toolbar) && matches!(i_part_id, 0 | 1 | 3 | 6) {
+            erase_rect_transparent(hdc, p_rect, p_clip);
+            handled = true;
+        }
+    } else if cls.eq_ignore_ascii_case("Toolbar")
+        || cls.eq_ignore_ascii_case("CommandModule")
+        || cls.eq_ignore_ascii_case("ReadingPane")
+        || cls.eq_ignore_ascii_case("PreviewPane")
+        || cls.eq_ignore_ascii_case("Ribbon")
+    {
+        if areas.toolbar {
+            if i_part_id == 5 {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                crate::panel_glass::draw_glass_divider(hdc, rc, true, is_dark);
+                handled = true;
+            } else if i_part_id == 0 || (matches!(i_part_id, 1 | 3 | 4) && i_state_id <= 1) {
+                erase_rect_transparent(hdc, p_rect, p_clip);
+                handled = true;
+            }
+        }
+    } else if cls.eq_ignore_ascii_case("ExplorerNavPane") || cls.eq_ignore_ascii_case("TreeView") {
+        if areas.nav_pane && (i_part_id == 0 || (i_part_id == 1 && i_state_id == 0)) {
+            erase_rect_transparent(hdc, p_rect, p_clip);
+            handled = true;
+        }
+    } else if cls.eq_ignore_ascii_case("ItemsView") || cls.eq_ignore_ascii_case("ListView") {
+        if areas.items_view && (i_part_id == 0 || (i_part_id == 1 && i_state_id == 0)) {
+            erase_rect_transparent(hdc, p_rect, p_clip);
+            handled = true;
+        }
+    } else if cls.eq_ignore_ascii_case("Status") {
+        if areas.status_bar && (i_part_id == 0 || i_part_id == 1) {
+            erase_rect_transparent(hdc, p_rect, p_clip);
+            handled = true;
+        }
+    }
+
+    if crate::glass_diag::is_diag_active() {
+        let hwnd_cls = crate::glass_diag::dc_hwnd_class(hdc);
+        crate::glass_diag::record_theme_draw(
+            &full_cls,
+            i_part_id,
+            i_state_id,
+            handled,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            &hwnd_cls,
+        );
+    }
+
+    if handled {
+        Some(S_OK)
+    } else {
+        None
+    }
+}
+
+unsafe fn erase_rect_transparent(hdc: HDC, p_rect: *const RECT, p_clip: *const RECT) {
+    if hdc.0.is_null() || p_rect.is_null() {
+        return;
+    }
+    let mut rc = *p_rect;
+    if !p_clip.is_null() {
+        let clip = *p_clip;
+        rc.left = rc.left.max(clip.left);
+        rc.top = rc.top.max(clip.top);
+        rc.right = rc.right.min(clip.right);
+        rc.bottom = rc.bottom.min(clip.bottom);
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w > 0 && h > 0 {
+        let _ = PatBlt(hdc, rc.left, rc.top, w, h, BLACKNESS);
+    }
+}
+
 unsafe extern "system" fn draw_theme_bg_hook(
     h_theme: HTHEME,
     hdc: HDC,
@@ -303,11 +493,25 @@ unsafe extern "system" fn draw_theme_bg_hook(
     p_rect: *const RECT,
     p_clip: *const RECT,
 ) -> HRESULT {
-    if should_suppress_focus_border(h_theme, i_part_id, i_state_id) {
-        return S_OK;
-    }
-    let orig: DrawThemeBgFn = std::mem::transmute(ORIG_DRAW_THEME_BG.load(Ordering::Relaxed));
-    orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_clip)
+    crate::safety::guard_hook(
+        "DrawThemeBackground",
+        || {
+            if should_suppress_focus_border(h_theme, i_part_id, i_state_id) {
+                return S_OK;
+            }
+            if let Some(hr) = handle_glass_theme_bg(h_theme, hdc, i_part_id, i_state_id, p_rect, p_clip) {
+                return hr;
+            }
+            let orig: DrawThemeBgFn =
+                std::mem::transmute(ORIG_DRAW_THEME_BG.load(Ordering::Relaxed));
+            orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_clip)
+        },
+        || {
+            let orig: DrawThemeBgFn =
+                std::mem::transmute(ORIG_DRAW_THEME_BG.load(Ordering::Relaxed));
+            orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_clip)
+        },
+    )
 }
 
 unsafe extern "system" fn draw_theme_bg_ex_hook(
@@ -318,11 +522,31 @@ unsafe extern "system" fn draw_theme_bg_ex_hook(
     p_rect: *const RECT,
     p_opts: *const DTBGOPTS,
 ) -> HRESULT {
-    if should_suppress_focus_border(h_theme, i_part_id, i_state_id) {
-        return S_OK;
-    }
-    let orig: DrawThemeBgExFn = std::mem::transmute(ORIG_DRAW_THEME_BG_EX.load(Ordering::Relaxed));
-    orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_opts)
+    crate::safety::guard_hook(
+        "DrawThemeBackgroundEx",
+        || {
+            if should_suppress_focus_border(h_theme, i_part_id, i_state_id) {
+                return S_OK;
+            }
+            const DTBG_CLIPRECT_FLAG: u32 = 0x0000_0001;
+            let clip_ptr = if !p_opts.is_null() && ((*p_opts).dwFlags & DTBG_CLIPRECT_FLAG) != 0 {
+                &(*p_opts).rcClip as *const RECT
+            } else {
+                std::ptr::null()
+            };
+            if let Some(hr) = handle_glass_theme_bg(h_theme, hdc, i_part_id, i_state_id, p_rect, clip_ptr) {
+                return hr;
+            }
+            let orig: DrawThemeBgExFn =
+                std::mem::transmute(ORIG_DRAW_THEME_BG_EX.load(Ordering::Relaxed));
+            orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_opts)
+        },
+        || {
+            let orig: DrawThemeBgExFn =
+                std::mem::transmute(ORIG_DRAW_THEME_BG_EX.load(Ordering::Relaxed));
+            orig(h_theme, hdc, i_part_id, i_state_id, p_rect, p_opts)
+        },
+    )
 }
 
 unsafe extern "C" fn dui_paint_background_hook(
@@ -334,10 +558,52 @@ unsafe extern "C" fn dui_paint_background_hook(
     c: *const RECT,
     d: *const RECT,
 ) {
+    let suppress_opaque_dui = crate::safety::guard_hook(
+        "DirectUI::PaintBackground_check",
+        || {
+            if element.is_null() || !crate::explorer_glass::is_dc_under_active_glass(dc) {
+                return false;
+            }
+            let role_addr = FN_DUI_ROLE.load(Ordering::Relaxed);
+            if role_addr != 0 {
+                let get_role: DuiIntFn = std::mem::transmute(role_addr);
+                let role = get_role(element);
+                if role == ROLE_SYSTEM_LISTITEM || role == ROLE_SYSTEM_OUTLINEITEM {
+                    return false;
+                }
+            }
+            if crate::explorer_glass::current_glass_areas().items_view {
+                let parent_addr = FN_DUI_PARENT.load(Ordering::Relaxed);
+                if parent_addr != 0 {
+                    let parent_fn: DuiParentFn = std::mem::transmute(parent_addr);
+                    if parent_fn(element).is_null() {
+                        erase_rect_transparent(dc, rc, b);
+                    }
+                }
+                return true;
+            }
+            false
+        },
+        || false,
+    );
+
     let orig_addr = ORIG_DUI_PAINT_BG.load(Ordering::Relaxed);
-    if orig_addr != 0 {
+    if orig_addr != 0 && !suppress_opaque_dui {
         let orig: DuiPaintBgFn = std::mem::transmute(orig_addr);
         orig(element, dc, value, rc, b, c, d);
+    }
+
+    if crate::glass_diag::is_diag_active() && !rc.is_null() {
+        let r = *rc;
+        let hwnd_cls = crate::glass_diag::dc_hwnd_class(dc);
+        crate::glass_diag::record_gdi_fill(
+            "DirectUI::PaintBackground",
+            &hwnd_cls,
+            r.right - r.left,
+            r.bottom - r.top,
+            0,
+            suppress_opaque_dui,
+        );
     }
 
     let snap = live_fx_snapshot();

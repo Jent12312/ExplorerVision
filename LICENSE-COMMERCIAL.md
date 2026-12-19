@@ -1,6 +1,6 @@
 # Коммерческая лицензия / Commercial License
 
-**ExplorerTags** (`Copyright (c) 2026 Atabek`) распространяется по модели **двойного лицензирования (Dual-License)**:
+**ExplorerVision** (`Copyright (c) 2026 Atabek`) распространяется по модели **двойного лицензирования (Dual-License)**:
 
 ---
 
@@ -8,14 +8,14 @@
 
 Для личного использования, обучения и проектов с открытым исходным кодом, совместимых с **GNU General Public License v3.0**, программа и исходный код предоставляются **бесплатно** на условиях файла [LICENSE](LICENSE).
 
-Если вы распространяете изменённую или производную версию ExplorerTags под GPLv3, вы обязаны открыть её полный исходный код под той же лицензией **GNU GPLv3**.
+Если вы распространяете изменённую или производную версию ExplorerVision под GPLv3, вы обязаны открыть её полный исходный код под той же лицензией **GNU GPLv3**.
 
 ---
 
 ## 2. Коммерческая лицензия (Commercial License)
 
 Если вы хотите:
-- встроить исходный код, модули (`explorer-tags-core`, `ExplorerTags.dll`) или компоненты ExplorerTags в закрытый (проприетарный) коммерческий продукт;
+- встроить исходный код, модули (`explorer-tags-core`, `explorer-glass-core`, `ExplorerTags.dll`) или компоненты ExplorerVision в закрытый (проприетарный) коммерческий продукт;
 - распространять модифицированную илиOEM-сборку без обязательств по раскрытию исходного кода под GNU GPLv3;
 - получить приоритетную поддержку, кастомизацию под корпоративную инфраструктуру или индивидуальные условия использования —
 
@@ -30,10 +30,10 @@
 
 ## English Summary
 
-**ExplorerTags** (`Copyright (c) 2026 Atabek`) is dual-licensed:
+**ExplorerVision** (`Copyright (c) 2026 Atabek`) is dual-licensed:
 
 1. **GNU GPLv3 ([LICENSE](LICENSE)):** Free for personal, educational, and GPLv3-compatible open-source use. Any redistribution or derivative work under GPLv3 must remain open-source under GPLv3.
-2. **Commercial License:** Required for integrating, bundling, or redistributing ExplorerTags components in proprietary / closed-source commercial software without GPLv3 copyleft obligations.
+2. **Commercial License:** Required for integrating, bundling, or redistributing ExplorerVision components in proprietary / closed-source commercial software without GPLv3 copyleft obligations.
 
 To request a commercial license, contact:
 - **Email:** `atabek12312@gmail.com`

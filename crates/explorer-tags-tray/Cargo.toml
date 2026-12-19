@@ -1,6 +1,6 @@
 [package]
 name = "explorer-tags-tray"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 
 [[bin]]
@@ -8,6 +8,8 @@ name = "explorer-tags-tray"
 path = "src/main.rs"
 
 [dependencies]
+explorer-glass-core = { path = "../explorer-glass-core" }
+explorer-glass-dwm = { path = "../explorer-glass-dwm" }
 explorer-tags-core = { path = "../explorer-tags-core" }
 slint = { version = "1.18", features = ["compat-1-2"] }
 image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp", "bmp", "gif"] }

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.1.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.2.0" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -18,7 +18,7 @@
   &nbsp;·&nbsp;
   <strong>Русский</strong>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.1.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.2.0)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Журнал изменений</a>
   &nbsp;·&nbsp;
@@ -29,10 +29,10 @@
   <a href="#сборка-из-исходников">Сборка из исходников</a>
 </p>
 
-**ExplorerVision** *(ранее **ExplorerTags**)* — нативное расширение для Проводника Windows 10 и 11 на **Rust + Slint + MinHook**, которое объединяет **цветные папки**, **нативные мульти-теги для папок и любых файлов**, **размеры папок** прямо в родной колонке **«Размер»**, **кастомизацию интерфейса Проводника** и мгновенный предпросмотр по клавише **Пробел** (QuickLook) с WebView2, 3D-просмотром, студийным медиаплеером и пагинацией.
+**ExplorerVision** *(ранее **ExplorerTags**)* — нативное расширение для Проводника Windows 10 и 11 на **Rust + Slint + MinHook**, которое объединяет **текстурное стекло DirectComposition** (для Проводника и панели задач), **цветные папки**, **нативные мульти-теги для папок и любых файлов**, **размеры папок** прямо в родной колонке **«Размер»**, **кастомизацию интерфейса Проводника** и мгновенный предпросмотр по клавише **Пробел** (QuickLook) с WebView2, 3D-просмотром, студийным медиаплеером и пагинацией.
 
 > [!NOTE]
-> **О переименовании (v2.1.0):** Начиная с версии **v2.1.0**, проект **ExplorerTags** переименован в **ExplorerVision** (`Jent12312/ExplorerVision`) — новое название точнее отражает расширенный набор возможностей. Для бесшовного обновления с v2.0.0 без потери пользовательских данных и настроек внутренние имена крейтов, бинарников (`ExplorerTags.dll`, `ExplorerTagsUI.exe`, `explorer-tags-tray.exe`), ключи реестра и каталог `%APPDATA%\ExplorerTags` сохранены прежними.
+> **О переименовании:** Начиная с версии **v2.1.0**, проект **ExplorerTags** переименован в **ExplorerVision** (`Jent12312/ExplorerVision`). Для бесшовного обновления с v2.0.0 без потери пользовательских данных и настроек внутренние имена крейтов, бинарников (`ExplorerTags.dll`, `ExplorerTagsUI.exe`, `explorer-tags-tray.exe`), ключи реестра и каталог `%APPDATA%\ExplorerTags` сохранены прежними.
 
 ---
 
@@ -40,10 +40,15 @@
 
 | Модуль | Что добавляет в Проводник Windows |
 |---|---|
+| **Стекло Проводника и панели задач** | Аппаратное текстурное стекло **DirectComposition** на Windows 10 и 11 (блюр `0–60 px`, зерно Blue Noise, скруглённые углы, кастомный оверлей кнопок заголовка, стекло панели задач) |
 | **Теги и цвета файлов/папок** | Мульти-теги для любых файлов (NTFS ADS) и папок (`desktop.ini`), нативные колонки **«Теги»** (`System.Keywords`) и **«Тег проекта»**, группировка, сортировка и студия 8-слойных `.ico` |
 | **Нативные размеры папок** | Реальные размеры папок прямо в колонке **«Размер»** (`байт / КБ / МБ / ГБ / ТБ`), IPC к Everything (`< 1 мс`) или быстрый Win32-обход с bottom-up кэшем |
 | **Explorer FX** | Зебра-строки в списке (`dui70.dll`), прозрачность активного/неактивного окна, режимы без рамок (перетаскивание по `Alt + ЛКМ`), `Always on Top` и скрытие рамки фокуса |
 | **QuickLook по Пробелу** | Мгновенный предпросмотр на базе WebView2: подсветка кода, Markdown, сортируемые таблицы CSV/TSV/XLSX, чистый PDF, офлайн 3D (`.obj`/`.stl`/`.glb`), медиаплеер и RAW/HEIC/SVG |
+
+<p align="center">
+  <img src="docs/screenshots/explorer-glass.png" alt="ExplorerVision — текстурное стекло DirectComposition в Проводнике Windows" width="840" />
+</p>
 
 <p align="center">
   <img src="docs/screenshots/explorer-folder-sizes.png" alt="Проводник Windows с цветными папками, группировкой по тегам, размерами папок и прозрачностью" width="840" />
@@ -53,7 +58,7 @@
 
 ## Установка и обновление
 
-1. Скачайте **`ExplorerVision_Setup_v2.1.0.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
+1. Скачайте **`ExplorerVision_Setup_v2.2.0.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
 2. Запустите установщик — **права администратора не требуются** (установка в `%LOCALAPPDATA%\Programs\ExplorerTags`, данные в `%APPDATA%\ExplorerTags`).
 3. Оставьте включённой опцию **«Показать столбец «Теги» в уже открытых папках»**, чтобы колонка **«Теги»** сразу появилась во всех папках.
 4. Обновление с **ExplorerTags v2.0.0** проходит автоматически и сохраняет все ваши теги, пользовательские иконки и настройки.
@@ -88,10 +93,16 @@
   * **Средний (~35% диска)** и **Быстрый** — переключаются мгновенно прямо во время обхода.
   * Тумблеры: смешанная сортировка папок с файлами, сетевые диски и **«Считать системные папки (Windows, Program Files, ProgramData)»** с предупреждением.
 
-### 3. Кастомизация Проводника (`ExplorerTags.dll` + контроллер окон)
-Встроенный резолвер PDB-символов (`pe_symbols.rs` с кэшированием RVA в `%APPDATA%\ExplorerTags\symbol_offsets.json`) и `minhook` обеспечивают нативное изменение поведения Проводника без сторонних утилит:
-* **Зебра-строки в списке:** Чередующаяся мягкая подсветка строк в таблице/списке Проводника через `dui70.dll` (`DirectUI::Element::PaintBackground`).
-* **Окна Проводника:** Регулировка прозрачности активного и неактивного окна (30%–100%), режимы без рамок (`BorderlessFrame`, `FullBorderless` с перетаскиванием по `Alt + ЛКМ`), закрепление `Always on Top` и скрытие пунктирной рамки фокуса (`ItemsView`).
+### 3. Стекло Проводника (DirectComposition) и кастомизация UI (`ExplorerTags.dll`)
+Встроенный резолвер PDB-символов (`pe_symbols.rs` с кэшированием RVA в `%APPDATA%\ExplorerTags\symbol_offsets.json`), `minhook` и собственный композитор **DirectComposition** преображают Проводник и панель задач нативно:
+* **Текстурное стекло для Проводника и панели задач:** размытие по Гауссу (`0–60 px`), насыщенность (`0–200%`), процедурное зерно Blue Noise (`Мелкий песок`, `Крупный мат`, `Морозное стекло`), раздельный HEX-цвет и плотность тонировки для тёмной и светлой тем, блик кромки `1 px`, DPI-скругление углов (`0–24 px`), кастомный оверлей кнопок (`_ / □ / ❐ / ×`) и ресайз по всем краям/углам.
+* **Стекло панели задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`):** единый профиль по умолчанию или 4 раздельных состояния (`Рабочий стол`, `Обычные окна`, `Развёрнутое`, `Пуск / Поиск`) с GPU-анимацией и защитой `SetWindowCompositionAttribute`.
+* **Мгновенные `< 16 мс` настройки и безопасность:** все параметры применяются в реальном времени без перезапуска Проводника, есть пресеты и аварийное отключение по **`Ctrl + Alt + Shift + G`**.
+* **Зебра-строки и окна:** мягкая подсветка строк (`dui70.dll`), прозрачность активного/неактивного окна (30%–100%), режимы без рамок (`Alt + ЛКМ`), `Always on Top` и скрытие рамки фокуса.
+
+<p align="center">
+  <img src="docs/screenshots/tray-glass.png" alt="Вкладка «Стекло» в параметрах ExplorerVision" width="740" />
+</p>
 
 <p align="center">
   <img src="docs/screenshots/tray-explorer-fx.png" alt="Вкладка «Вид Проводника» в параметрах ExplorerVision" width="740" />
@@ -157,6 +168,7 @@
 | **Ctrl + F** | QuickLook (режим кода) | Поиск по строкам файла |
 | **Ctrl + Alt + B** | В любом месте | Переключить режим рамок Проводника |
 | **Ctrl + Alt + T** | В любом месте | Включить / выключить прозрачность окон Проводника |
+| **Ctrl + Alt + Shift + G** | В любом месте | Аварийное отключение стекла DirectComposition |
 | **Alt + ЛКМ** | Полный Borderless Проводник | Перетаскивание окна Проводника за любую область |
 | **ПКМ по папке / файлу** | Проводник Windows | Открыть **«Настроить папку...»** или **«Настроить теги файла...»** |
 | **ЛКМ по иконке трея** | Панель задач | Открыть окно параметров ExplorerVision |
@@ -170,6 +182,9 @@ ExplorerVision/
 ├── assets/
 │   └── brand/                   # Фирменный логотип, баннер (SVG) и иконки (PNG, ICO)
 ├── crates/
+│   ├── explorer-glass-dwm/      # Зондирование DWM, версии ОС и ординалы Shared Visual
+│   ├── explorer-glass-core/     # Пайплайн DirectComposition, Blue Noise и скруглённые рамки
+│   ├── explorer-glass-sandbox/  # Изолированная песочница тестирования стекла
 │   ├── explorer-tags-core/      # Ядро: desktop.ini, NTFS ADS (:ExplorerTags),
 │   │                            # NTFS File ID, Win32 FindFirstFileExW + bottom-up кэш,
 │   │                            # IPC-брокер Named Pipe и резолвер PDB-символов
