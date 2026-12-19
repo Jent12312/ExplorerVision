@@ -678,8 +678,9 @@ impl GlassSurface {
         win_origin: (i32, i32),
         win_size: (i32, i32),
     ) -> Result<(), GlassError> {
+        let caller_is_pm_v2 = is_thread_per_monitor_v2();
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let (fx, fy, cw, ch) = if is_thread_per_monitor_v2() {
+        let (fx, fy, cw, ch) = if caller_is_pm_v2 {
             let fx = win_origin.0 + self.frame_inset_x;
             let fy = win_origin.1 + self.frame_inset_y;
             let cw = (win_size.0 - self.frame_inset_x * 2).max(1) as u32;
@@ -749,8 +750,9 @@ impl GlassSurface {
         ctx: &GlassGraphicsContext,
         window_origin: (i32, i32),
     ) -> Result<(), GlassError> {
+        let caller_is_pm_v2 = is_thread_per_monitor_v2();
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let (fx, fy) = if is_thread_per_monitor_v2() {
+        let (fx, fy) = if caller_is_pm_v2 {
             (
                 window_origin.0 + self.frame_inset_x,
                 window_origin.1 + self.frame_inset_y,

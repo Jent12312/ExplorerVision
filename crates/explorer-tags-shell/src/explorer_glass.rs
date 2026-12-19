@@ -365,6 +365,10 @@ unsafe fn move_caption_overlay_fast(hwnd: HWND, win_left: i32, win_top: i32, win
     if !is_hwnd_under_active_glass(hwnd) || !current_glass_areas().titlebar {
         return;
     }
+    if !explorer_glass_core::is_thread_per_monitor_v2() {
+        sync_caption_overlay_for_hwnd(hwnd);
+        return;
+    }
     let key = hwnd.0 as isize;
     let (inset_x, inset_y) = THREAD_SURFACES
         .with(|m| {

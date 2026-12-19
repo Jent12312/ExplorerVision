@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.1" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -18,7 +18,7 @@
   &nbsp;·&nbsp;
   <strong>Русский</strong>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.3.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.3.1)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Журнал изменений</a>
   &nbsp;·&nbsp;
@@ -58,7 +58,7 @@
 
 ## Установка и обновление
 
-1. Скачайте **`ExplorerVision_Setup_v2.3.0.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
+1. Скачайте **`ExplorerVision_Setup_v2.3.1.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
 2. Запустите установщик — **права администратора не требуются** (установка в `%LOCALAPPDATA%\Programs\ExplorerTags`, данные в `%APPDATA%\ExplorerTags`).
 3. Оставьте включённой опцию **«Показать столбец «Теги» в уже открытых папках»**, чтобы колонка **«Теги»** сразу появилась во всех папках.
 4. Обновление с **ExplorerTags v2.0.0** проходит автоматически и сохраняет все ваши теги, пользовательские иконки и настройки.

@@ -345,19 +345,19 @@ fn probe_win10_shared_visual() -> Result<(u32, bool, String), (bool, String)> {
 
             let attempts = [
                 ProbeAttempt {
-                    label: "7-arg full_rect + full_size + exclude",
+                    label: "7-arg vscreen + full_size + exclude",
                     inc: &[],
                     excl: &exclude_self,
-                    src: full_rect,
+                    src: vscreen_rect,
                     dst: full_size,
                     flags: u32::MAX,
                     unit: false,
                 },
                 ProbeAttempt {
-                    label: "7-arg vscreen + full_size + exclude",
+                    label: "7-arg full_rect + full_size + exclude",
                     inc: &[],
                     excl: &exclude_self,
-                    src: vscreen_rect,
+                    src: full_rect,
                     dst: full_size,
                     flags: u32::MAX,
                     unit: false,

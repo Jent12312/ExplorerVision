@@ -2,6 +2,13 @@
 
 Все заметные изменения в проекте **ExplorerVision** фиксируются в этом файле.
 
+## [2.3.1] — 2026-12-19
+
+### Исправления
+- **Стекло DirectComposition на втором мониторе (`#164`):** в `compute_shared_visual_src_and_dest` (`backdrop.rs`) исправлена передача `src_rect` в ординал `#164` (`DwmpUpdateSharedVirtualDesktopVisual`) — теперь всегда передаётся полный `virtual_rect` с отрицательными `left`/`top`, что устраняет смещение живого фона с основного монитора на вторичный.
+- **Приоритет `vscreen_rect` в зонде DWM (`probe.rs`):** вариант пробы с `vscreen_rect` поставлен первым.
+- **Смешанный DPI (`surface.rs`, `explorer_glass.rs`):** проверка `is_thread_per_monitor_v2()` в `sync_bounds_fast` и `sync_position_fast` перенесена до входа в `DpiContextGuard::enter_pm_v2()`, а в `move_caption_overlay_fast` добавлен откат на `sync_caption_overlay_for_hwnd` для не-PMv2 потоков.
+
 ## [2.3.0] — 2026-12-19
 
 ### Новое и улучшенное

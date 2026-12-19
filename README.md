@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.1" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -18,7 +18,7 @@
   &nbsp;·&nbsp;
   <a href="README.ru.md">Русский</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Download Installer (v2.3.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Download Installer (v2.3.1)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp;
@@ -58,7 +58,7 @@
 
 ## Installation & Upgrade
 
-1. Download **`ExplorerVision_Setup_v2.3.0.exe`** from [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
+1. Download **`ExplorerVision_Setup_v2.3.1.exe`** from [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
 2. Run the installer — **no administrator rights required** (installs per-user into `%LOCALAPPDATA%\Programs\ExplorerTags`, data stored in `%APPDATA%\ExplorerTags`).
 3. Keep **"Show the Tags column in previously opened folders"** checked if you want Explorer to display the **Tags** column immediately across existing folders.
 4. Upgrading from **ExplorerTags v2.0.0** is completely automatic and preserves all your tags, custom icons, and settings.

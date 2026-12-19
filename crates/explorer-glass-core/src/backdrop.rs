@@ -215,6 +215,21 @@ fn vscreen_to_rect(vscreen: (i32, i32, i32, i32)) -> RECT {
     }
 }
 
+/// Computes `(src_rect, dest_size)` for ordinal `#164` (`DwmpUpdateSharedVirtualDesktopVisual`)
+/// anchored at `virtual_rect` so secondary monitors with negative coordinates map 1:1.
+pub fn compute_shared_visual_src_and_dest(
+    virtual_rect: RECT,
+    use_unit_scale: bool,
+) -> (RECT, SIZE) {
+    let vw = (virtual_rect.right - virtual_rect.left).max(1);
+    let vh = (virtual_rect.bottom - virtual_rect.top).max(1);
+    if use_unit_scale {
+        (virtual_rect, SIZE { cx: 1, cy: 1 })
+    } else {
+        (virtual_rect, SIZE { cx: vw, cy: vh })
+    }
+}
+
 /// Computes `(offset_x, offset_y, roi_clip)` aligning a `layer_rect`-origin visual to `client_origin`/`client_size`.
 pub fn compute_layer_offset_and_roi(
     client_origin: (i32, i32),
@@ -709,19 +724,8 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
                 || self.last_excludes != excludes_raw
                 || self.last_below_signature != below_sig
             {
-                let (src_rect, dest_size) = if self.use_unit_scale {
-                    (virtual_rect, SIZE { cx: 1, cy: 1 })
-                } else {
-                    (
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: vw,
-                            bottom: vh,
-                        },
-                        SIZE { cx: vw, cy: vh },
-                    )
-                };
+                let (src_rect, dest_size) =
+                    compute_shared_visual_src_and_dest(virtual_rect, self.use_unit_scale);
 
                 let exclude_hwnds: Vec<HWND> = excludes_raw
                     .iter()
@@ -1173,5 +1177,55 @@ mod tests {
         assert_eq!(oy2, -700.0);
         assert_eq!(roi2.right, 3840.0);
         assert_eq!(roi2.bottom, 1080.0);
+    }
+
+    #[test]
+    fn test_shared_visual_src_and_dest_aligns_negative_and_right_monitors() {
+        // Left secondary monitor (-1920..0) + primary (0..1920)
+        let left_vrect = RECT {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (src, dst) = compute_shared_visual_src_and_dest(left_vrect, false);
+        assert_eq!(src.left, -1920);
+        assert_eq!(src.top, 0);
+        assert_eq!(dst.cx, 3840);
+        assert_eq!(dst.cy, 1080);
+
+        let (ox, oy, _) = compute_layer_offset_and_roi((-1500, 150), (900, 600), left_vrect, 8.0);
+        assert_eq!(src.left + (-ox as i32), -1500);
+        assert_eq!(src.top + (-oy as i32), 150);
+
+        // Top secondary monitor (y: -1080..0)
+        let top_vrect = RECT {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (top_src, top_dst) = compute_shared_visual_src_and_dest(top_vrect, false);
+        assert_eq!(top_src.left, 0);
+        assert_eq!(top_src.top, -1080);
+        assert_eq!(top_dst.cx, 1920);
+        assert_eq!(top_dst.cy, 2160);
+        let (tox, toy, _) = compute_layer_offset_and_roi((300, -800), (800, 500), top_vrect, 8.0);
+        assert_eq!(top_src.left + (-tox as i32), 300);
+        assert_eq!(top_src.top + (-toy as i32), -800);
+
+        // Right secondary monitor (x: 1920..3840)
+        let right_vrect = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let (right_src, right_dst) = compute_shared_visual_src_and_dest(right_vrect, false);
+        assert_eq!(right_src.left, 0);
+        assert_eq!(right_dst.cx, 3840);
+        let (rox, roy, _) = compute_layer_offset_and_roi((2200, 120), (800, 600), right_vrect, 8.0);
+        assert_eq!(right_src.left + (-rox as i32), 2200);
+        assert_eq!(right_src.top + (-roy as i32), 120);
     }
 }
