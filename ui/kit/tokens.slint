@@ -1,0 +1,43 @@
+export global StudioTheme {
+    in-out property <bool> dark-mode: true;
+    in-out property <color> accent: #8b5cf6;
+
+    // Слои стекла и поверхностей (Optical Studio)
+    out property <color> window-bg: dark-mode ? #0d0d12ec : #f5f6faef;
+    out property <color> sidebar-bg: dark-mode ? #121219e0 : #ffffffe6;
+    out property <color> card-bg: dark-mode ? #171720e4 : #fffffff0;
+    out property <color> card-elevated: dark-mode ? #1e1e29eb : #f8fafcf5;
+    out property <color> input-bg: dark-mode ? #101016eb : #eff1f6f5;
+    out property <color> viewport-bg: dark-mode ? #0a0a0f : #f1f3f7;
+
+    // Световые кромки и границы
+    out property <color> edge-specular: dark-mode ? #ffffff1a : #ffffffd8;
+    out property <color> border-subtle: dark-mode ? #262633 : #e2e5ed;
+    out property <color> border-strong: dark-mode ? #343446 : #cbd2df;
+
+    // Интерактивные состояния
+    out property <color> hover-bg: dark-mode ? #22222f : #ebedf5;
+    out property <color> pressed-bg: dark-mode ? #2b2b3b : #dfe3ee;
+    out property <color> accent-soft: accent.with-alpha(dark-mode ? 0.16 : 0.12);
+    out property <color> accent-hover-bg: accent.with-alpha(dark-mode ? 0.24 : 0.18);
+    out property <color> accent-border: accent.with-alpha(dark-mode ? 0.55 : 0.45);
+
+    // Текстовая иерархия
+    out property <color> text-primary: dark-mode ? #f4f4f7 : #0c0c12;
+    out property <color> text-secondary: dark-mode ? #c8c8d6 : #3b3c4a;
+    out property <color> text-muted: dark-mode ? #858598 : #6b6e7d;
+
+    // Семантические цвета
+    out property <color> danger: dark-mode ? #f87171 : #dc2626;
+    out property <color> danger-soft: dark-mode ? #3b161b : #fee2e2;
+    out property <color> danger-border: dark-mode ? #68252c : #fca5a5;
+    out property <color> success: dark-mode ? #34d399 : #059669;
+    out property <color> warning: dark-mode ? #fbbf24 : #d97706;
+
+    // Типографика и радиусы
+    out property <string> font-ui: "Segoe UI Variable, Segoe UI, sans-serif";
+    out property <string> font-mono: "Cascadia Code, Consolas, Courier New, monospace";
+    out property <length> radius-window: 12px;
+    out property <length> radius-card: 10px;
+    out property <length> radius-control: 7px;
+}

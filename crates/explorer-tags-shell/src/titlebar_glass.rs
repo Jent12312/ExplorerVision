@@ -363,6 +363,7 @@ impl Drop for CaptionOverlayChild {
 
 impl CaptionOverlayChild {
     pub unsafe fn attach(parent_hwnd: HWND) -> Option<Self> {
+        let _dpi = explorer_glass_core::DpiContextGuard::enter_pm_v2();
         if parent_hwnd.0.is_null() || !IsWindow(parent_hwnd).as_bool() {
             return None;
         }
@@ -414,6 +415,7 @@ impl CaptionOverlayChild {
         is_dark: bool,
         corner_radius_dip: f32,
     ) {
+        let _dpi = explorer_glass_core::DpiContextGuard::enter_pm_v2();
         if self.overlay_hwnd.0.is_null() || !IsWindow(self.overlay_hwnd).as_bool() {
             return;
         }
@@ -526,6 +528,7 @@ impl CaptionOverlayChild {
         dpi: u32,
         is_maximized: bool,
     ) {
+        let _dpi = explorer_glass_core::DpiContextGuard::enter_pm_v2();
         if self.overlay_hwnd.0.is_null() || !self.visible || !IsWindow(self.overlay_hwnd).as_bool() {
             return;
         }

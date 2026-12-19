@@ -194,7 +194,8 @@ impl EffectChain {
 }
 
 fn query_virtual_screen() -> (i32, i32, i32, i32) {
-    // SAFETY: Reading virtual desktop bounds from Win32 `GetSystemMetrics`.
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    // SAFETY: Reading physical virtual desktop bounds from Win32 `GetSystemMetrics` under PMv2 DPI context.
     unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -296,8 +297,9 @@ fn find_desktop_shell_hwnd() -> Option<HWND> {
 }
 
 fn query_window_rect_or_vscreen(hwnd: HWND, fallback: RECT) -> RECT {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
     let mut rc = RECT::default();
-    // SAFETY: Querying Win32 bounds of `hwnd` if still valid.
+    // SAFETY: Querying physical Win32 bounds of `hwnd` if still valid under PMv2 DPI context.
     let ok = unsafe { IsWindow(hwnd).as_bool() && GetWindowRect(hwnd, &mut rc).is_ok() };
     if ok && rc.right > rc.left && rc.bottom > rc.top {
         rc
@@ -645,19 +647,9 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             return Ok(());
         }
 
-        let vscreen = if !refresh_monitors {
-            if let Some(vs) = self.cached_vscreen {
-                vs
-            } else {
-                let vs = query_virtual_screen();
-                self.cached_vscreen = Some(vs);
-                vs
-            }
-        } else {
-            let vs = query_virtual_screen();
-            self.cached_vscreen = Some(vs);
-            vs
-        };
+        let vscreen = query_virtual_screen();
+        let monitors_changed = refresh_monitors || self.cached_vscreen != Some(vscreen);
+        self.cached_vscreen = Some(vscreen);
         let (vx, vy, vw, vh) = vscreen;
         let virtual_rect = RECT {
             left: vx,
@@ -669,11 +661,11 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.last_client_origin = client_origin;
         self.last_client_size = client_size;
 
-        if refresh_monitors || self.wallpaper_rect != Some(virtual_rect) {
-            let _ = self.bind_wallpaper(ctx, virtual_rect, refresh_monitors);
+        if monitors_changed || self.wallpaper_rect != Some(virtual_rect) {
+            let _ = self.bind_wallpaper(ctx, virtual_rect, monitors_changed);
         }
 
-        if refresh_monitors && self.desktop_thumb != 0 {
+        if monitors_changed && self.desktop_thumb != 0 {
             if let Some(desk_src) = self.desktop_hwnd {
                 let new_rc = query_window_rect_or_vscreen(desk_src, virtual_rect);
                 if self.desktop_rect != Some(new_rc) {
@@ -1092,25 +1084,15 @@ impl BackdropProvider for FrostedFallbackBackdrop {
         _refresh_z_order: bool,
         refresh_monitors: bool,
     ) -> Result<(), GlassError> {
-        let vscreen = if !refresh_monitors {
-            if let Some(vs) = self.cached_vscreen {
-                vs
-            } else {
-                let vs = query_virtual_screen();
-                self.cached_vscreen = Some(vs);
-                vs
-            }
-        } else {
-            let vs = query_virtual_screen();
-            self.cached_vscreen = Some(vs);
-            vs
-        };
+        let vscreen = query_virtual_screen();
+        let monitors_changed = refresh_monitors || self.cached_vscreen != Some(vscreen);
+        self.cached_vscreen = Some(vscreen);
         let virtual_rect = vscreen_to_rect(vscreen);
         self.last_client_origin = client_origin;
         self.last_client_size = client_size;
 
-        if refresh_monitors || self.wallpaper_rect != Some(virtual_rect) {
-            let _ = self.bind_wallpaper(ctx, virtual_rect, refresh_monitors);
+        if monitors_changed || self.wallpaper_rect != Some(virtual_rect) {
+            let _ = self.bind_wallpaper(ctx, virtual_rect, monitors_changed);
         }
         self.update_clips(vscreen)
     }

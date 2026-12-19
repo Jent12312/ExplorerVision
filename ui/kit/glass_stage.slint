@@ -1,0 +1,293 @@
+import { StudioTheme } from "tokens.slint";
+import { IconBrandSymbol, IconFolder } from "icons.slint";
+import { AiryBadge } from "controls.slint";
+
+export component GlassOpticalStage inherits Rectangle {
+    in property <int> glass-mode: 2; // 0: Off, 1: Layered, 2: Glass
+    in property <int> blur-radius: 28;
+    in property <int> saturation-pct: 135;
+    in property <int> corner-radius: 8;
+    in property <int> noise-intensity-pct: 14;
+    in property <bool> highlight-enabled: true;
+    in property <int> highlight-opacity-pct: 16;
+    in property <color> tint-color: #101218;
+    in property <int> tint-opacity-pct: 48;
+    in property <int> tint-theme: 0; // 0: Dark, 1: Light
+    in property <bool> taskbar-enabled: true;
+    in property <int> taskbar-state-idx: 0;
+    in property <int> tb-blur-radius: 18;
+    in property <int> tb-tint-opacity-pct: 22;
+    in property <int> tb-highlight-opacity-pct: 14;
+    in property <string> backend-badge: "DirectComposition";
+
+    height: 196px;
+    border-radius: StudioTheme.radius-card;
+    border-width: 1px;
+    border-color: StudioTheme.border-subtle;
+    clip: true;
+
+    // Атмосферный фон рабочего стола (адаптируется под выбранную тему тонировки)
+    background: tint-theme == 1 ?
+        @linear-gradient(135deg, #dbeafe 0%, #ede9fe 48%, #cffafe 100%) :
+        @linear-gradient(135deg, #07060f 0%, #170d2e 52%, #081a2c 100%);
+
+    // Декоративные световые пятна «обоев», чтобы было видно преломление стекла
+    Rectangle {
+        x: 24px;
+        y: 16px;
+        width: 150px;
+        height: 150px;
+        border-radius: 75px;
+        background: tint-theme == 1 ? #8b5cf640 : #7c3aed55;
+    }
+
+    Rectangle {
+        x: parent.width - 190px;
+        y: 20px;
+        width: 160px;
+        height: 160px;
+        border-radius: 80px;
+        background: tint-theme == 1 ? #38bdf844 : #0ea5e944;
+    }
+
+    // Мини-окно Проводника поверх обоев
+    Rectangle {
+        x: 18px;
+        y: 14px;
+        width: max(220px, parent.width - 36px);
+        height: parent.height - (taskbar-enabled ? 46px : 26px);
+        border-radius: glass-mode == 2 ? (corner-radius * 1px) : 8px;
+        border-width: 1px;
+        border-color: tint-theme == 1 ? #0000001c : #ffffff24;
+        clip: true;
+
+        background: glass-mode == 0 ? (tint-theme == 1 ? #ffffff : #19191e) :
+                    glass-mode == 1 ? (tint-theme == 1 ? #fffffff0 : #19191ee6) :
+                    tint-color.with-alpha(clamp(tint-opacity-pct / 100.0, 0.14, 0.94));
+
+        // 1px верхний оптический блик кромки
+        if glass-mode == 2 && highlight-enabled : Rectangle {
+            x: 1px;
+            y: 0px;
+            width: max(0px, parent.width - 2px);
+            height: 1px;
+            background: #ffffff.with-alpha(clamp(highlight-opacity-pct / 100.0, 0.0, 0.65));
+        }
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 7px;
+
+            // Шапка мини-Проводника + телеметрия
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+
+                    IconBrandSymbol {
+                        size: 16px;
+                        primary-color: StudioTheme.accent;
+                        secondary-color: StudioTheme.accent.brighter(0.25);
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: "Проекты / ExplorerVision";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: tint-theme == 1 ? #0f172a : #f8fafc;
+                        vertical-alignment: center;
+                    }
+                }
+
+                AiryBadge {
+                    text: glass-mode == 0 ? "Выкл" :
+                          glass-mode == 1 ? "Layered" :
+                          "Blur " + blur-radius + " px / Tint " + tint-opacity-pct + "%";
+                    accent-tint: glass-mode == 2;
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: tint-theme == 1 ? #00000012 : #ffffff14;
+            }
+
+            // Тело мини-Проводника (сайдбар + список папок)
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                // Мини-сайдбар
+                Rectangle {
+                    width: 86px;
+                    border-radius: 6px;
+                    background: tint-theme == 1 ? #00000008 : #ffffff08;
+
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 5px;
+                        alignment: start;
+
+                        for nav in ["Рабочий стол", "Документы", "Репозитории"] : Text {
+                            text: nav;
+                            font-family: StudioTheme.font-ui;
+                            font-size: 10px;
+                            color: nav == "Репозитории" ? (tint-theme == 1 ? #0f172a : #ffffff) : (tint-theme == 1 ? #475569 : #94a3b8);
+                            font-weight: nav == "Репозитории" ? 600 : 400;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Мини-список файлов и папок
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 20px;
+
+                        IconFolder {
+                            size: 14px;
+                            icon-color: StudioTheme.accent;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: "Release v2.3.0";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: tint-theme == 1 ? #0f172a : #f1f5f9;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            height: 17px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: StudioTheme.accent-border;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                alignment: center;
+                                Text {
+                                    text: "Релиз";
+                                    font-size: 9.5px;
+                                    color: StudioTheme.accent;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "142 МБ";
+                            font-family: StudioTheme.font-mono;
+                            font-size: 10px;
+                            color: tint-theme == 1 ? #475569 : #94a3b8;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 20px;
+
+                        IconFolder {
+                            size: 14px;
+                            icon-color: #38bdf8;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: "Design Assets";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11px;
+                            color: tint-theme == 1 ? #1e293b : #cbd5e1;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: "84.6 МБ";
+                            font-family: StudioTheme.font-mono;
+                            font-size: 10px;
+                            color: tint-theme == 1 ? #475569 : #94a3b8;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Живая мини-панель задач внизу стенда
+    Rectangle {
+        x: 0px;
+        y: parent.height - 28px;
+        width: parent.width;
+        height: 28px;
+        background: !taskbar-enabled || glass-mode != 2 ? (tint-theme == 1 ? #eef2f7f0 : #101016f2) :
+                    tint-color.with-alpha(clamp(tb-tint-opacity-pct / 100.0, 0.08, 0.94));
+
+        Rectangle {
+            y: 0px;
+            width: parent.width;
+            height: 1px;
+            background: taskbar-enabled && glass-mode == 2 ?
+                #ffffff.with-alpha(clamp(tb-highlight-opacity-pct / 100.0, 0.04, 0.65)) :
+                (tint-theme == 1 ? #00000018 : #ffffff18);
+        }
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: "Панель задач";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: tint-theme == 1 ? #0f172a : #f8fafc;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: taskbar-state-idx == 1 ? "/ Обычные окна" :
+                          taskbar-state-idx == 2 ? "/ Развёрнутое" :
+                          taskbar-state-idx == 3 ? "/ Пуск / Поиск" :
+                          "/ Рабочий стол";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 10.5px;
+                    color: tint-theme == 1 ? #475569 : #94a3b8;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: backend-badge + " / R " + corner-radius + "px / Sat " + saturation-pct + "%";
+                font-family: StudioTheme.font-mono;
+                font-size: 10px;
+                color: tint-theme == 1 ? #475569 : #94a3b8;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

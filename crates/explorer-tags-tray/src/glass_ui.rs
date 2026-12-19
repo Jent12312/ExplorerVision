@@ -178,26 +178,21 @@ pub fn reconcile_mode_selection(
 
     match target {
         ExplorerBackdropMode::Glass => {
-            fx_cfg.opacity_enabled = false;
-            fx_cfg.border_mode = BorderMode::Default;
+            glass_cfg.mode = ExplorerBackdropMode::Glass;
         }
-        ExplorerBackdropMode::Layered => {
-            fx_cfg.opacity_enabled = true;
-        }
-        ExplorerBackdropMode::Off => {
-            fx_cfg.opacity_enabled = false;
+        ExplorerBackdropMode::Layered | ExplorerBackdropMode::Off => {
+            glass_cfg.mode = ExplorerBackdropMode::Off;
         }
     }
+    fx_cfg.opacity_enabled = false;
+    fx_cfg.border_mode = BorderMode::Default;
 
     fx_cfg.opacity_enabled != prev_opacity || fx_cfg.border_mode != prev_border
 }
 
 pub fn reconcile_fx_toggle(fx_cfg: &ExplorerFxConfig, glass_cfg: &mut GlassConfig) -> bool {
-    if fx_cfg.opacity_enabled && glass_cfg.mode != ExplorerBackdropMode::Layered {
-        glass_cfg.mode = ExplorerBackdropMode::Layered;
-        return true;
-    }
-    if !fx_cfg.opacity_enabled && glass_cfg.mode == ExplorerBackdropMode::Layered {
+    let _ = fx_cfg;
+    if glass_cfg.mode == ExplorerBackdropMode::Layered {
         glass_cfg.mode = ExplorerBackdropMode::Off;
         return true;
     }
@@ -288,19 +283,14 @@ mod tests {
         assert!(!fx.opacity_enabled);
         assert_eq!(fx.border_mode, BorderMode::Default);
 
-        let changed_layered =
+        let changed_off =
             reconcile_mode_selection(ExplorerBackdropMode::Layered, &mut glass, &mut fx);
-        assert!(changed_layered);
-        assert_eq!(glass.mode, ExplorerBackdropMode::Layered);
-        assert!(fx.opacity_enabled);
+        assert!(!changed_off);
+        assert_eq!(glass.mode, ExplorerBackdropMode::Off);
+        assert!(!fx.opacity_enabled);
 
-        fx.opacity_enabled = false;
+        glass.mode = ExplorerBackdropMode::Layered;
         assert!(reconcile_fx_toggle(&fx, &mut glass));
         assert_eq!(glass.mode, ExplorerBackdropMode::Off);
-
-        fx.opacity_enabled = true;
-        glass.mode = ExplorerBackdropMode::Glass;
-        assert!(reconcile_fx_toggle(&fx, &mut glass));
-        assert_eq!(glass.mode, ExplorerBackdropMode::Layered);
     }
 }

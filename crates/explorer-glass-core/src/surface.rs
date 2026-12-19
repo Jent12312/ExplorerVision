@@ -44,7 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backdrop::{create_backdrop_provider, BackdropProvider};
 use crate::config::{HighlightEdge, NoisePattern, SurfaceStyle, TintSpec};
-use crate::geometry::{effective_corner_radius_px, noise_surface_bucket};
+use crate::geometry::{
+    effective_corner_radius_px, is_thread_per_monitor_v2, noise_surface_bucket, DpiContextGuard,
+};
 use crate::graphics::{GlassError, GlassGraphicsContext};
 use crate::noise::generate_blue_noise_tile;
 
@@ -103,6 +105,7 @@ fn create_backdrop_host_window(
     target_hwnd: HWND,
     visible: bool,
 ) -> Result<HWND, GlassError> {
+    let _dpi = DpiContextGuard::enter_pm_v2();
     ensure_backdrop_host_class();
     let fw = (frame_rc.right - frame_rc.left).max(1);
     let fh = (frame_rc.bottom - frame_rc.top).max(1);
@@ -311,12 +314,16 @@ pub fn restore_taskbar_native_accent(target_hwnd: HWND) {
     set_window_accent_policy(target_hwnd, ACCENT_ENABLE_BLURBEHIND, 2, 0x0000_0000);
 }
 
-fn query_visible_frame_and_insets(target_hwnd: HWND) -> (RECT, i32, i32) {
+fn query_visible_frame_and_insets(target_hwnd: HWND, is_taskbar: bool) -> (RECT, i32, i32) {
+    let _dpi = DpiContextGuard::enter_pm_v2();
     let mut win_rc = RECT::default();
     let mut frame_rc = RECT::default();
-    // SAFETY: Querying target window outer bounds and DWM extended frame bounds.
+    // SAFETY: Querying target window outer bounds and DWM extended frame bounds under PMv2 DPI context.
     unsafe {
         let _ = GetWindowRect(target_hwnd, &mut win_rc);
+        if is_taskbar {
+            return (win_rc, 0, 0);
+        }
         if DwmGetWindowAttribute(
             target_hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -330,6 +337,9 @@ fn query_visible_frame_and_insets(target_hwnd: HWND) -> (RECT, i32, i32) {
     }
     let inset_x = frame_rc.left - win_rc.left;
     let inset_y = frame_rc.top - win_rc.top;
+    if inset_x.abs() > 32 || inset_y.abs() > 32 {
+        return (win_rc, 0, 0);
+    }
     (frame_rc, inset_x, inset_y)
 }
 
@@ -390,6 +400,7 @@ pub struct GlassSurface {
     is_dark: bool,
     in_live_resize: bool,
     transparency_mode: TargetTransparencyMode,
+    last_dpi: u32,
 
     client_size: (u32, u32),
 }
@@ -465,7 +476,8 @@ impl GlassSurface {
         if !is_visible {
             return Err(GlassError::InvalidWindow);
         }
-        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd);
+        let is_taskbar = transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
+        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd, is_taskbar);
         let fw = (frame_rc.right - frame_rc.left).max(1) as u32;
         let fh = (frame_rc.bottom - frame_rc.top).max(1) as u32;
 
@@ -578,6 +590,7 @@ impl GlassSurface {
             is_dark: initial_style.is_dark,
             in_live_resize: false,
             transparency_mode,
+            last_dpi: 0,
             client_size: (fw, fh),
         };
 
@@ -665,10 +678,25 @@ impl GlassSurface {
         win_origin: (i32, i32),
         win_size: (i32, i32),
     ) -> Result<(), GlassError> {
-        let fx = win_origin.0 + self.frame_inset_x;
-        let fy = win_origin.1 + self.frame_inset_y;
-        let cw = (win_size.0 - self.frame_inset_x * 2).max(1) as u32;
-        let ch = (win_size.1 - self.frame_inset_x - self.frame_inset_y).max(1) as u32;
+        let _dpi = DpiContextGuard::enter_pm_v2();
+        let (fx, fy, cw, ch) = if is_thread_per_monitor_v2() {
+            let fx = win_origin.0 + self.frame_inset_x;
+            let fy = win_origin.1 + self.frame_inset_y;
+            let cw = (win_size.0 - self.frame_inset_x * 2).max(1) as u32;
+            let ch = (win_size.1 - self.frame_inset_x - self.frame_inset_y).max(1) as u32;
+            (fx, fy, cw, ch)
+        } else {
+            let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
+            let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
+            self.frame_inset_x = inset_x;
+            self.frame_inset_y = inset_y;
+            (
+                frame_rc.left,
+                frame_rc.top,
+                (frame_rc.right - frame_rc.left).max(1) as u32,
+                (frame_rc.bottom - frame_rc.top).max(1) as u32,
+            )
+        };
         self.last_frame_origin = (fx, fy);
         self.client_size = (cw, ch);
 
@@ -721,8 +749,19 @@ impl GlassSurface {
         ctx: &GlassGraphicsContext,
         window_origin: (i32, i32),
     ) -> Result<(), GlassError> {
-        let fx = window_origin.0 + self.frame_inset_x;
-        let fy = window_origin.1 + self.frame_inset_y;
+        let _dpi = DpiContextGuard::enter_pm_v2();
+        let (fx, fy) = if is_thread_per_monitor_v2() {
+            (
+                window_origin.0 + self.frame_inset_x,
+                window_origin.1 + self.frame_inset_y,
+            )
+        } else {
+            let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
+            let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
+            self.frame_inset_x = inset_x;
+            self.frame_inset_y = inset_y;
+            (frame_rc.left, frame_rc.top)
+        };
         self.last_frame_origin = (fx, fy);
         let needs_z = !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd);
         // SAFETY: Moving companion `backdrop_hwnd` and restoring its Z-order immediately behind `self.hwnd` if needed.
@@ -769,13 +808,23 @@ impl GlassSurface {
             return Ok(());
         }
 
-        let (frame_rc, _, _) = query_visible_frame_and_insets(self.hwnd);
+        let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
+        let (frame_rc, _, _) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
         let fw = (frame_rc.right - frame_rc.left).max(1) as u32;
         let fh = (frame_rc.bottom - frame_rc.top).max(1) as u32;
-        if (frame_rc.left, frame_rc.top) != self.last_frame_origin || (fw, fh) != self.client_size {
-            self.sync_window_geometry_no_commit(ctx, self.hwnd, true, false)?;
+        // SAFETY: Querying per-window DPI for `self.hwnd` to detect cross-monitor DPI changes.
+        let cur_dpi = unsafe {
+            let d = GetDpiForWindow(self.hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        if (frame_rc.left, frame_rc.top) != self.last_frame_origin
+            || (fw, fh) != self.client_size
+            || cur_dpi != self.last_dpi
+        {
+            self.sync_window_geometry_no_commit(ctx, self.hwnd, true, cur_dpi != self.last_dpi)?;
             return ctx.commit();
         }
+        let _dpi = DpiContextGuard::enter_pm_v2();
 
         // SAFETY: Querying topmost style and visibility of `self.hwnd` and `self.backdrop_hwnd`.
         let (target_topmost, backdrop_topmost, backdrop_vis) = unsafe {
@@ -916,10 +965,17 @@ impl GlassSurface {
             return Ok(());
         }
 
-        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd);
+        let _dpi = DpiContextGuard::enter_pm_v2();
+        let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
+        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd, is_taskbar);
         self.frame_inset_x = inset_x;
         self.frame_inset_y = inset_y;
         self.last_frame_origin = (frame_rc.left, frame_rc.top);
+        // SAFETY: Recording current per-window DPI for cross-monitor change detection.
+        self.last_dpi = unsafe {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
 
         let cw = (frame_rc.right - frame_rc.left).max(1) as u32;
         let ch = (frame_rc.bottom - frame_rc.top).max(1) as u32;

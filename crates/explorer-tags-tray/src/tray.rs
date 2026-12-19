@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 200;
 pub const WM_WAKE_SETTINGS: u32 = WM_USER + 201;
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 const TRAY_ID: u32 = 1;
 
 pub fn wake_existing_tray() -> bool {
@@ -43,6 +44,30 @@ static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 type TrayActionCallback = Box<dyn Fn(u32) + Send + Sync + 'static>;
 static TRAY_ACTION_CB: Mutex<Option<TrayActionCallback>> = Mutex::new(None);
+
+pub fn show_tray_balloon(title: &str, body: &str) {
+    let Ok(mut lock) = ACTIVE_NID.lock() else {
+        return;
+    };
+    let Some(safe) = lock.as_mut() else {
+        return;
+    };
+    let mut nid = safe.0;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    nid.szInfoTitle.fill(0);
+    for (i, ch) in title.encode_utf16().take(63).enumerate() {
+        nid.szInfoTitle[i] = ch;
+    }
+    nid.szInfo.fill(0);
+    for (i, ch) in body.encode_utf16().take(255).enumerate() {
+        nid.szInfo[i] = ch;
+    }
+    // SAFETY: Updating our active `NOTIFYICONDATAW` balloon notification via Win32 `Shell_NotifyIconW(NIM_MODIFY)`.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
 
 pub fn set_tray_action_callback<F>(cb: F)
 where
@@ -178,6 +203,11 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(cb) = lock.as_ref() {
                 cb(1001); // 1001 = Открыть настройки
             }
+        } else if event == NIN_BALLOONUSERCLICK {
+            let lock = TRAY_ACTION_CB.lock().unwrap();
+            if let Some(cb) = lock.as_ref() {
+                cb(1005); // 1005 = Открыть вкладку Система (Обновления)
+            }
         } else if event == WM_RBUTTONUP {
             let mut pt = POINT::default();
             GetCursorPos(&mut pt).ok();
@@ -186,10 +216,12 @@ unsafe extern "system" fn tray_wnd_proc(
             let hmenu = CreatePopupMenu().unwrap_or(HMENU::default());
             let opt1: Vec<u16> = "Параметры ExplorerVision\0".encode_utf16().collect();
             let opt2: Vec<u16> = "Открыть папку с иконками\0".encode_utf16().collect();
+            let opt_upd: Vec<u16> = "Проверить обновления\0".encode_utf16().collect();
             let opt3: Vec<u16> = "Выход\0".encode_utf16().collect();
 
             AppendMenuW(hmenu, MF_STRING, 1001, PCWSTR(opt1.as_ptr())).ok();
             AppendMenuW(hmenu, MF_STRING, 1002, PCWSTR(opt2.as_ptr())).ok();
+            AppendMenuW(hmenu, MF_STRING, 1004, PCWSTR(opt_upd.as_ptr())).ok();
             AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()).ok();
             AppendMenuW(hmenu, MF_STRING, 1003, PCWSTR(opt3.as_ptr())).ok();
 

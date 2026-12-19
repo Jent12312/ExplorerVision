@@ -6,36 +6,141 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use explorer_tags_core::{
-    apply_item_settings, detect_system_theme, get_item_state, get_or_create_tinted_icon,
-    parse_tag_list, remove_folder_color, remove_item_tags, reset_item, TagsStore,
+    apply_item_settings, apply_studio_window_chrome, detect_theme_with_accent,
+    end_window_drag_resize_session, find_own_visible_window, find_own_window_by_title,
+    get_item_state, get_or_create_styled_tinted_icon, hsv_to_rgb, is_drag_resize_session_active,
+    minimize_window, parse_tag_list, remove_folder_color, remove_item_tags,
+    render_tinted_preview_rgba, reset_item, rgb_to_hsv, start_window_drag_session,
+    start_window_resize_session, update_window_drag_session, update_window_resize_session,
+    CustomIconStyle, ResizeEdge, TagsStore,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 
-fn read_configured_theme_mode() -> String {
+const BRAND_ICON_FILENAMES: &[&str] = &[
+    "ExplorerVision Violet.ico",
+    "ExplorerVision Indigo.ico",
+    "ExplorerVision Lavender.ico",
+    "ExplorerVision Magenta.ico",
+    "ExplorerVision Cyan.ico",
+    "ExplorerVision Emerald.ico",
+];
+
+fn read_configured_theme_and_accent() -> (String, String) {
     let cfg_path = TagsStore::app_data_dir().join("explorer_fx.json");
     if let Ok(content) = std::fs::read_to_string(cfg_path) {
-        if content.contains("\"theme_mode\": \"dark\"") || content.contains("\"theme_mode\":\"dark\"") {
-            return "dark".to_string();
-        }
-        if content.contains("\"theme_mode\": \"light\"") || content.contains("\"theme_mode\":\"light\"") {
-            return "light".to_string();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            let mode = val
+                .get("theme_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string();
+            let accent = val
+                .get("accent_preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("violet")
+                .to_string();
+            return (mode, accent);
         }
     }
-    "auto".to_string()
+    ("auto".to_string(), "violet".to_string())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("SLINT_BACKEND", "winit-software");
     let app = AppWindow::new()?;
 
-    let theme_mode = read_configured_theme_mode();
-    let theme = detect_system_theme(&theme_mode);
+    let (theme_mode, accent_preset) = read_configured_theme_and_accent();
+    let theme = detect_theme_with_accent(&theme_mode, &accent_preset);
     app.set_dark_mode(theme.is_dark);
     app.set_accent_color(slint::Color::from_rgb_u8(
         theme.accent_rgb[0],
         theme.accent_rgb[1],
         theme.accent_rgb[2],
     ));
+
+    // Применяем нативную DWM-хромировку сразу после создания HWND окна
+    let chrome_is_dark = theme.is_dark;
+    let chrome_timer = slint::Timer::default();
+    chrome_timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_millis(16),
+        move || {
+            if let Some(hwnd) = find_own_window_by_title("ExplorerVision").or_else(find_own_visible_window) {
+                apply_studio_window_chrome(hwnd, chrome_is_dark, true);
+            }
+        },
+    );
+
+    let drag_pump_timer = Rc::new(slint::Timer::default());
+    let start_pump = {
+        let timer = drag_pump_timer.clone();
+        move || {
+            let timer_inner = timer.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(8),
+                move || {
+                    if !is_drag_resize_session_active() {
+                        timer_inner.stop();
+                        return;
+                    }
+                    update_window_drag_session();
+                },
+            );
+        }
+    };
+
+    {
+        let start_pump = start_pump.clone();
+        app.on_window_drag_started(move || {
+            if let Some(hwnd) = find_own_window_by_title("ExplorerVision").or_else(find_own_visible_window) {
+                start_window_drag_session(hwnd);
+                start_pump();
+            }
+        });
+    }
+
+    app.on_window_drag_moved(|| {
+        update_window_drag_session();
+    });
+
+    {
+        let timer_end = drag_pump_timer.clone();
+        app.on_window_drag_ended(move || {
+            timer_end.stop();
+            end_window_drag_resize_session();
+        });
+    }
+
+    {
+        let start_pump = start_pump.clone();
+        app.on_window_resize_started(move |edge_code| {
+            if let Some(edge) = ResizeEdge::from_index(edge_code) {
+                if let Some(hwnd) = find_own_window_by_title("ExplorerVision").or_else(find_own_visible_window) {
+                    start_window_resize_session(hwnd, edge, 520, 460);
+                    start_pump();
+                }
+            }
+        });
+    }
+
+    app.on_window_resize_moved(|| {
+        update_window_resize_session();
+    });
+
+    {
+        let timer_end = drag_pump_timer.clone();
+        app.on_window_resize_ended(move || {
+            timer_end.stop();
+            end_window_drag_resize_session();
+        });
+    }
+
+    app.on_window_minimize(|| {
+        if let Some(hwnd) = find_own_window_by_title("ExplorerVision").or_else(find_own_visible_window) {
+            minimize_window(hwnd);
+        }
+    });
 
     // 1. Получаем пути переданных папок и файлов
     let target_folders: Vec<PathBuf> = std::env::args()
@@ -44,14 +149,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|p| p.is_dir() || p.is_file())
         .collect();
 
-    // 2. Загружаем иконки
+    // 2. Загружаем фирменные и классические иконки (единая сквозная индексация)
     let icons_dir = find_icons_directory();
-    let loaded_icons = load_all_icons(&icons_dir);
-    let loaded_icons_rc = Rc::new(loaded_icons);
+    let (brand_icons, classic_icons) = load_brand_and_classic_icons(&icons_dir);
+    let brand_count = brand_icons.len();
+
+    let mut all_icons = Vec::with_capacity(brand_count + classic_icons.len());
+    all_icons.extend(brand_icons.iter().cloned());
+    all_icons.extend(classic_icons.iter().cloned());
+    let loaded_icons_rc = Rc::new(all_icons);
+
+    let mut brand_rows_vec: Vec<IconRow> = Vec::new();
+    let mut cur_brand_row: Vec<IconData> = Vec::new();
+    for (idx, (title, img, _)) in brand_icons.iter().enumerate() {
+        cur_brand_row.push(IconData {
+            id: idx as i32,
+            title: title.clone().into(),
+            image: img.clone(),
+        });
+        if cur_brand_row.len() == 3 {
+            brand_rows_vec.push(IconRow {
+                items: ModelRc::new(VecModel::from(std::mem::take(&mut cur_brand_row))),
+            });
+        }
+    }
+    if !cur_brand_row.is_empty() {
+        brand_rows_vec.push(IconRow {
+            items: ModelRc::new(VecModel::from(cur_brand_row)),
+        });
+    }
+    app.set_brand_rows(ModelRc::new(VecModel::from(brand_rows_vec)));
+
+    let classic_icons_rc = Rc::new(classic_icons);
     let initial_icon_rc = Rc::new(RefCell::new(None::<slint::Image>));
 
     let mut current_cols = 0;
-    recompute_icon_rows(&app, &loaded_icons_rc, 620.0, &mut current_cols);
+    recompute_icon_rows(&app, &classic_icons_rc, brand_count, 520.0, &mut current_cols);
 
     // 3. Загружаем теги и состояние выделения
     let tags_store = Rc::new(RefCell::new(TagsStore::load()));
@@ -77,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Адаптивная авто-подгонка сетки под ширину окна
     let resize_timer = slint::Timer::default();
-    let timer_icons = loaded_icons_rc.clone();
+    let timer_icons = classic_icons_rc.clone();
     let timer_store = tags_store.clone();
     let timer_sel_tags = selected_tags_rc.clone();
     let timer_app = app.as_weak();
@@ -88,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ui) = timer_app.upgrade() {
             let width = ui.get_visible_grid_width();
             if width > 120.0 {
-                recompute_icon_rows(&ui, &timer_icons, width, &mut tracked_cols);
+                recompute_icon_rows(&ui, &timer_icons, brand_count, width, &mut tracked_cols);
                 if (width - tracked_tag_width).abs() > 24.0 {
                     tracked_tag_width = width;
                     refresh_tag_chips_in_ui(&ui, &timer_store.borrow(), &timer_sel_tags.borrow(), width);
@@ -119,35 +252,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
-        let color_sel_app = app.as_weak();
-        let custom_path_for_color = custom_icon_path_rc.clone();
+        let last_preview_tick = Rc::new(RefCell::new(None::<std::time::Instant>));
+        let hsv_app = app.as_weak();
+        let custom_path_for_hsv = custom_icon_path_rc.clone();
         let user_picked = user_picked_color_rc.clone();
-        app.on_custom_color_selected(move |hex| {
-            apply_hex_color_preview(&color_sel_app, &custom_path_for_color, &user_picked, hex.as_str(), true);
+        app.on_hsv_changing(move |h, s, v| {
+            let rgb = hsv_to_rgb(h, s, v);
+            let hex = format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            if let Some(ui) = hsv_app.upgrade() {
+                sync_picker_ui(&ui, h, s, v, rgb, &hex);
+            }
+            let now = std::time::Instant::now();
+            let should_render = last_preview_tick
+                .borrow()
+                .map(|t| now.duration_since(t).as_millis() >= 35)
+                .unwrap_or(true);
+            if should_render {
+                *last_preview_tick.borrow_mut() = Some(now);
+                apply_rgb_in_memory_preview(&hsv_app, &custom_path_for_hsv, &user_picked, rgb, true);
+            }
         });
     }
 
     {
-        let gen_color_app = app.as_weak();
-        let custom_path_for_gen = custom_icon_path_rc.clone();
+        let hsv_commit_app = app.as_weak();
+        let custom_path_for_commit = custom_icon_path_rc.clone();
         let user_picked = user_picked_color_rc.clone();
-        app.on_generate_color_clicked(move |hex| {
-            apply_hex_color_preview(&gen_color_app, &custom_path_for_gen, &user_picked, hex.as_str(), true);
+        app.on_hsv_committed(move |h, s, v| {
+            let rgb = hsv_to_rgb(h, s, v);
+            let hex = format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            if let Some(ui) = hsv_commit_app.upgrade() {
+                sync_picker_ui(&ui, h, s, v, rgb, &hex);
+            }
+            apply_hex_color_preview(&hsv_commit_app, &custom_path_for_commit, &user_picked, &hex, true);
         });
     }
 
     {
-        let sys_color_app = app.as_weak();
-        let custom_path_for_sys = custom_icon_path_rc.clone();
+        let hex_app = app.as_weak();
+        let custom_path_for_hex = custom_icon_path_rc.clone();
         let user_picked = user_picked_color_rc.clone();
-        app.on_open_system_color_picker(move || {
-            let init_rgb = [59, 130, 246];
-            if let Some(rgb) = show_windows_color_picker(init_rgb) {
-                let hex = format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                apply_hex_color_preview(&sys_color_app, &custom_path_for_sys, &user_picked, &hex, true);
-                if let Some(ui) = sys_color_app.upgrade() {
-                    ui.set_custom_color_hex(hex.into());
+        app.on_hex_submitted(move |hex| {
+            if let Some(rgb) = parse_hex_color(hex.as_str()) {
+                let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+                let clean = format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                if let Some(ui) = hex_app.upgrade() {
+                    sync_picker_ui(&ui, h, s, v, rgb, &clean);
                 }
+                apply_hex_color_preview(&hex_app, &custom_path_for_hex, &user_picked, &clean, true);
+            }
+        });
+    }
+
+    {
+        let style_app = app.as_weak();
+        let custom_path_for_style = custom_icon_path_rc.clone();
+        let user_picked = user_picked_color_rc.clone();
+        app.on_custom_icon_style_changed(move |_style_idx| {
+            let hex = style_app
+                .upgrade()
+                .map(|ui| ui.get_custom_color_hex().to_string())
+                .unwrap_or_default();
+            if !hex.trim().is_empty() {
+                apply_hex_color_preview(&style_app, &custom_path_for_style, &user_picked, &hex, true);
             }
         });
     }
@@ -284,13 +451,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let custom_borrow = custom_path_for_apply.borrow();
-            let icon_path_str: Option<String> = if let Some(p) = custom_borrow.as_ref() {
+            let mut icon_path_str: Option<String> = if let Some(p) = custom_borrow.as_ref() {
                 Some(p.to_string_lossy().to_string())
             } else if icon_idx >= 0 && (icon_idx as usize) < icons_paths_clone.len() {
                 Some(icons_paths_clone[icon_idx as usize].clone())
             } else {
                 None
             };
+            if icon_path_str.is_none() {
+                if let Some(ui) = app_weak.upgrade() {
+                    if ui.get_custom_color_active() {
+                        if let Some(rgb) = parse_hex_color(ui.get_custom_color_hex().as_str()) {
+                            let style = if ui.get_custom_icon_style() == 1 {
+                                CustomIconStyle::BrandSymbol
+                            } else {
+                                CustomIconStyle::StandardFolder
+                            };
+                            if let Ok(p) = get_or_create_styled_tinted_icon(rgb, style) {
+                                icon_path_str = Some(p.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+            }
             let icon_path = icon_path_str.as_deref();
             let tags = sel_clone.borrow().clone();
             let tags_arg = if folders.len() > 1 && tags.is_empty() {
@@ -404,34 +587,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Удаление выбранных тегов из справочника
+    // Поиск тегов, изменение цвета тега и удаление из словаря
     {
         let app_weak = app.as_weak();
         let store_rc = tags_store.clone();
         let sel_rc = selected_tags_rc.clone();
-        app.on_delete_selected_tags_clicked(move || {
-            let to_remove: Vec<String> = sel_rc.borrow().clone();
-            if to_remove.is_empty() {
-                return;
-            }
-            {
-                let mut store = store_rc.borrow_mut();
-                for name in &to_remove {
-                    store.remove_tag(name);
-                }
-            }
-            sel_rc.borrow_mut().clear();
+        app.on_tag_search_changed(move |_q| {
             if let Some(ui) = app_weak.upgrade() {
-                ui.set_preview_tag_name("".into());
-                ui.set_has_selected_tags(false);
                 let w = ui.get_visible_grid_width().max(540.0);
                 refresh_tag_chips_in_ui(&ui, &store_rc.borrow(), &sel_rc.borrow(), w);
             }
         });
     }
 
+    {
+        let app_weak = app.as_weak();
+        let store_rc = tags_store.clone();
+        let sel_rc = selected_tags_rc.clone();
+        app.on_update_tag_color_clicked(move |tag_name, hex| {
+            let norm = normalize_color_hex(hex.as_str());
+            if store_rc.borrow_mut().set_tag_color(tag_name.as_str(), norm) {
+                if let Some(ui) = app_weak.upgrade() {
+                    let w = ui.get_visible_grid_width().max(540.0);
+                    refresh_tag_chips_in_ui(&ui, &store_rc.borrow(), &sel_rc.borrow(), w);
+                }
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let store_rc = tags_store.clone();
+        let sel_rc = selected_tags_rc.clone();
+        app.on_delete_single_tag_clicked(move |tag_name| {
+            let target = tag_name.to_string();
+            if store_rc.borrow_mut().remove_tag(&target) {
+                sel_rc.borrow_mut().retain(|t| t != &target);
+                if let Some(ui) = app_weak.upgrade() {
+                    let sel = sel_rc.borrow();
+                    ui.set_preview_tag_name(sel.join("; ").into());
+                    ui.set_has_selected_tags(!sel.is_empty());
+                    let w = ui.get_visible_grid_width().max(540.0);
+                    refresh_tag_chips_in_ui(&ui, &store_rc.borrow(), &sel, w);
+                }
+            }
+        });
+    }
+
     app.run()?;
     Ok(())
+}
+
+fn sync_picker_ui(ui: &AppWindow, h: f32, s: f32, v: f32, rgb: [u8; 3], hex_upper: &str) {
+    let hue_rgb = hsv_to_rgb(h, 1.0, 1.0);
+    ui.set_picker_hue(h);
+    ui.set_picker_sat(s);
+    ui.set_picker_val(v);
+    ui.set_picker_hue_color(slint::Color::from_rgb_u8(hue_rgb[0], hue_rgb[1], hue_rgb[2]));
+    ui.set_picker_current_color(slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]));
+    ui.set_picker_rgb_r(rgb[0] as i32);
+    ui.set_picker_rgb_g(rgb[1] as i32);
+    ui.set_picker_rgb_b(rgb[2] as i32);
+    ui.set_custom_color_hex(hex_upper.into());
+}
+
+fn apply_rgb_in_memory_preview(
+    app_weak: &slint::Weak<AppWindow>,
+    custom_path_rc: &Rc<RefCell<Option<PathBuf>>>,
+    user_picked_rc: &Rc<RefCell<bool>>,
+    rgb: [u8; 3],
+    mark_user_picked: bool,
+) {
+    let style = app_weak
+        .upgrade()
+        .map(|ui| {
+            if ui.get_custom_icon_style() == 1 {
+                CustomIconStyle::BrandSymbol
+            } else {
+                CustomIconStyle::StandardFolder
+            }
+        })
+        .unwrap_or(CustomIconStyle::StandardFolder);
+
+    if let Ok((rgba, w, h)) = render_tinted_preview_rgba(rgb, style) {
+        let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+        let img = slint::Image::from_rgba8(buffer);
+        if let Some(ui) = app_weak.upgrade() {
+            ui.set_preview_folder_icon(img);
+            ui.set_custom_color_active(true);
+            ui.set_selected_icon_index(-1);
+        }
+        *custom_path_rc.borrow_mut() = None;
+        if mark_user_picked {
+            *user_picked_rc.borrow_mut() = true;
+        }
+    }
 }
 
 fn apply_hex_color_preview(
@@ -442,7 +692,20 @@ fn apply_hex_color_preview(
     mark_user_picked: bool,
 ) {
     if let Some(rgb) = parse_hex_color(hex) {
-        if let Ok(icon_path) = get_or_create_tinted_icon(rgb) {
+        let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+        let clean = format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        let style = app_weak
+            .upgrade()
+            .map(|ui| {
+                sync_picker_ui(&ui, h, s, v, rgb, &clean);
+                if ui.get_custom_icon_style() == 1 {
+                    CustomIconStyle::BrandSymbol
+                } else {
+                    CustomIconStyle::StandardFolder
+                }
+            })
+            .unwrap_or(CustomIconStyle::StandardFolder);
+        if let Ok(icon_path) = get_or_create_styled_tinted_icon(rgb, style) {
             if let Some(img) = load_ico_as_slint_image(&icon_path) {
                 if let Some(ui) = app_weak.upgrade() {
                     ui.set_preview_folder_icon(img);
@@ -460,14 +723,15 @@ fn apply_hex_color_preview(
 
 fn recompute_icon_rows(
     app: &AppWindow,
-    loaded_icons: &[(String, slint::Image, String)],
+    classic_icons: &[(String, slint::Image, String)],
+    id_offset: usize,
     available_width: f32,
     current_cols: &mut usize,
 ) {
     let padding_and_scrollbar = 20.0 + 16.0;
     let inner_width = (available_width - padding_and_scrollbar).max(120.0);
-    let spacing = 8.0;
-    let target_slot = 142.0;
+    let spacing = 6.0;
+    let target_slot = 136.0;
     let cols = ((inner_width + spacing) / target_slot).floor().clamp(2.0, 16.0) as usize;
     let card_w = ((inner_width - spacing * (cols - 1) as f32) / (cols as f32)).floor();
 
@@ -481,9 +745,9 @@ fn recompute_icon_rows(
     let mut rows: Vec<IconRow> = Vec::new();
     let mut current_row = Vec::new();
 
-    for (idx, (title, img, _path)) in loaded_icons.iter().enumerate() {
+    for (idx, (title, img, _path)) in classic_icons.iter().enumerate() {
         current_row.push(IconData {
-            id: idx as i32,
+            id: (id_offset + idx) as i32,
             title: title.clone().into(),
             image: img.clone(),
         });
@@ -509,12 +773,16 @@ fn refresh_tag_chips_in_ui(
     selected_tags: &[String],
     available_width: f32,
 ) {
+    let query = app.get_tag_search_query().trim().to_lowercase();
     let max_row_w = (available_width - 24.0).max(240.0);
     let mut rows: Vec<TagChipRow> = Vec::new();
     let mut cur_row: Vec<TagChipItem> = Vec::new();
     let mut cur_w = 0.0f32;
 
     for item in store.items() {
+        if !query.is_empty() && !item.name.to_lowercase().contains(&query) {
+            continue;
+        }
         let is_selected = selected_tags.iter().any(|s| s == &item.name);
         let parsed_color = item.color_hex.as_deref().and_then(parse_hex_color);
         let est_w = (item.name.chars().count() as f32 * 7.6) + 34.0 + if parsed_color.is_some() { 10.0 } else { 0.0 };
@@ -566,6 +834,7 @@ fn update_folder_header(
         app.set_has_selection(false);
         app.set_file_only_mode(false);
         app.set_folder_name("Объект не выбран".into());
+        app.set_folder_path_hint("Выберите папку или файл".into());
         app.set_folder_count(0);
         app.set_current_tag("".into());
         app.set_preview_tag_name("".into());
@@ -586,6 +855,11 @@ fn update_folder_header(
                 .and_then(|n| n.to_str())
                 .unwrap_or("Объект");
             app.set_folder_name(name.into());
+            let parent_hint = folders[0]
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            app.set_folder_path_hint(parent_hint.into());
 
             let state = get_item_state(&folders[0]);
             let current_tags = if !state.tags.is_empty() {
@@ -644,6 +918,7 @@ fn update_folder_header(
                 format!("Выделено объектов: {}", folders.len())
             };
             app.set_folder_name(label.into());
+            app.set_folder_path_hint("Групповое применение".into());
             app.set_current_tag("".into());
             app.set_preview_tag_name("".into());
             app.set_has_selected_tags(false);
@@ -681,6 +956,34 @@ fn find_icons_directory() -> PathBuf {
     }
 
     PathBuf::from("Icons")
+}
+
+fn load_brand_and_classic_icons(
+    icons_dir: &Path,
+) -> (
+    Vec<(String, slint::Image, String)>,
+    Vec<(String, slint::Image, String)>,
+) {
+    let mut brand_list = Vec::new();
+    let brand_dir = icons_dir.join("Brand");
+    if brand_dir.is_dir() {
+        for filename in BRAND_ICON_FILENAMES {
+            let file = brand_dir.join(filename);
+            if file.is_file() {
+                if let Some(img) = load_ico_as_slint_image(&file) {
+                    let stem = file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("ExplorerVision")
+                        .replace("ExplorerVision ", "");
+                    brand_list.push((stem, img, file.to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+
+    let classic_list = load_all_icons(icons_dir);
+    (brand_list, classic_list)
 }
 
 fn load_all_icons(icons_dir: &Path) -> Vec<(String, slint::Image, String)> {
@@ -755,50 +1058,6 @@ fn normalize_color_hex(raw: &str) -> Option<String> {
     let clean = raw.trim().trim_start_matches('#');
     if clean.len() == 6 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         Some(format!("#{}", clean.to_uppercase()))
-    } else {
-        None
-    }
-}
-
-#[repr(C)]
-struct CHOOSECOLORW {
-    l_struct_size: u32,
-    hwnd_owner: windows::Win32::Foundation::HWND,
-    h_instance: windows::Win32::Foundation::HWND,
-    rgb_result: u32,
-    lp_cust_colors: *mut u32,
-    flags: u32,
-    l_cust_data: isize,
-    lpfn_hook: Option<unsafe extern "system" fn(windows::Win32::Foundation::HWND, u32, usize, isize) -> usize>,
-    lp_template_name: *const u16,
-}
-
-#[link(name = "comdlg32")]
-extern "system" {
-    fn ChooseColorW(lpcc: *mut CHOOSECOLORW) -> windows::Win32::Foundation::BOOL;
-}
-
-fn show_windows_color_picker(initial_rgb: [u8; 3]) -> Option<[u8; 3]> {
-    let mut cust_colors = [0x00FFFFFFu32; 16];
-    let init_color = (initial_rgb[0] as u32) | ((initial_rgb[1] as u32) << 8) | ((initial_rgb[2] as u32) << 16);
-    let mut cc = CHOOSECOLORW {
-        l_struct_size: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwnd_owner: windows::Win32::Foundation::HWND::default(),
-        h_instance: windows::Win32::Foundation::HWND::default(),
-        rgb_result: init_color,
-        lp_cust_colors: cust_colors.as_mut_ptr(),
-        flags: 0x01 | 0x02,
-        l_cust_data: 0,
-        lpfn_hook: None,
-        lp_template_name: std::ptr::null(),
-    };
-
-    let ok = unsafe { ChooseColorW(&mut cc) };
-    if ok.as_bool() {
-        let r = (cc.rgb_result & 0xFF) as u8;
-        let g = ((cc.rgb_result >> 8) & 0xFF) as u8;
-        let b = ((cc.rgb_result >> 16) & 0xFF) as u8;
-        Some([r, g, b])
     } else {
         None
     }

@@ -1,0 +1,341 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { IconBrandSymbol } from "kit/icons.slint";
+import { StudioButton, StudioCard, StudioSwitch, AiryBadge } from "kit/controls.slint";
+
+export component SystemView inherits ScrollView {
+    in-out property <bool> quicklook-enabled: true;
+    in-out property <bool> autostart-enabled: false;
+    in-out property <int> theme-mode: 0; // 0: Как в Windows, 1: Тёмная, 2: Светлая
+    in-out property <int> accent-preset: 0; // 0: Violet, 1: System, 2: Cyan, 3: Emerald, 4: Graphite
+
+    in-out property <bool> auto-check-updates: true;
+    in property <string> app-version-text: "v2.3.0";
+    in property <bool> update-checking: false;
+    in property <bool> update-available: false;
+    in property <bool> update-downloading: false;
+    in property <int> update-download-pct: 0;
+    in property <string> update-latest-version: "";
+    in property <string> update-status-text: "Автопроверка обновлений включена";
+    in property <string> update-notes-text: "";
+
+    callback quicklook-toggled(bool);
+    callback autostart-toggled(bool);
+    callback theme-mode-changed(int);
+    callback accent-preset-changed(int);
+    callback clear-icon-cache-clicked();
+    callback auto-check-updates-toggled(bool);
+    callback check-updates-clicked();
+    callback download-update-clicked();
+    callback open-releases-page-clicked();
+
+    VerticalLayout {
+        width: max(320px, parent.visible-width);
+        padding-right: 10px;
+        spacing: 12px;
+        alignment: start;
+
+        // Карточка 1: Поведение системы
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+
+                Text {
+                    text: "Поведение и интеграция";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                StudioSwitch {
+                    text: "Быстрый предпросмотр файлов по клавише «Пробел» (QuickLook)";
+                    description: "Мгновенный просмотр изображений, кода, Markdown, таблиц, PDF, Office и 3D-моделей прямо из Проводника.";
+                    checked <=> quicklook-enabled;
+                    toggled(val) => { quicklook-toggled(val); }
+                }
+
+                StudioSwitch {
+                    text: "Автозапуск ExplorerVision при входе в Windows";
+                    description: "Поддерживает работу трея, горячих клавиш и живого стекла DirectComposition в фоне.";
+                    checked <=> autostart-enabled;
+                    toggled(val) => { autostart-toggled(val); }
+                }
+            }
+        }
+
+        // Карточка 2: Оформление и акцент
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+
+                Text {
+                    text: "Оформление и акцент";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Тема интерфейса:";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 12px;
+                        color: StudioTheme.text-secondary;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        for t_lbl[t_idx] in ["Как в Windows", "Тёмная", "Светлая"] : StudioButton {
+                            text: t_lbl;
+                            selected: theme-mode == t_idx;
+                            clicked => {
+                                theme-mode = t_idx;
+                                theme-mode-changed(t_idx);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: StudioTheme.border-subtle;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Цветовой акцент студии:";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 12px;
+                        color: StudioTheme.text-secondary;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        for preset[p_idx] in [
+                            { name: "Shadow Violet", color: #8b5cf6 },
+                            { name: "Системный Windows", color: #3b82f6 },
+                            { name: "Ice Cyan", color: #38bdf8 },
+                            { name: "Emerald", color: #10b981 },
+                            { name: "Graphite", color: #a1a1aa },
+                        ] : Rectangle {
+                            height: 32px;
+                            border-radius: StudioTheme.radius-control;
+                            background: accent-preset == p_idx ? StudioTheme.accent-soft : (touch-preset.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated);
+                            border-width: 1px;
+                            border-color: accent-preset == p_idx ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                            touch-preset := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    accent-preset = p_idx;
+                                    accent-preset-changed(p_idx);
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 12px;
+                                spacing: 8px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 10px;
+                                    height: 10px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    background: preset.color;
+                                }
+
+                                Text {
+                                    text: preset.name;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 12px;
+                                    font-weight: accent-preset == p_idx ? 600 : 400;
+                                    color: accent-preset == p_idx ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Карточка 3: Обновления
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Обновления";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        color: StudioTheme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 6px;
+
+                        AiryBadge {
+                            text: app-version-text;
+                        }
+
+                        if update-available : AiryBadge {
+                            text: "Доступна v" + update-latest-version;
+                            accent-tint: true;
+                        }
+                    }
+                }
+
+                StudioSwitch {
+                    text: "Автоматически проверять обновления при запуске";
+                    checked <=> auto-check-updates;
+                    toggled(val) => { auto-check-updates-toggled(val); }
+                }
+
+                Text {
+                    text: update-status-text;
+                    font-family: StudioTheme.font-ui;
+                    font-size: 12px;
+                    color: update-available ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                if update-notes-text != "" : Text {
+                    text: update-notes-text;
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    wrap: word-wrap;
+                }
+
+                if update-downloading : Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: StudioTheme.dark-mode ? #242430 : #e2e5ed;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: 6px;
+                        width: parent.width * clamp(update-download-pct, 0, 100) / 100;
+                        border-radius: 3px;
+                        background: StudioTheme.accent;
+
+                        animate width { duration: 120ms; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    if update-available && !update-downloading : StudioButton {
+                        text: "Скачать и установить";
+                        primary: true;
+                        compact: true;
+                        clicked => { download-update-clicked(); }
+                    }
+
+                    StudioButton {
+                        text: update-checking ? "Проверка..." : "Проверить сейчас";
+                        compact: true;
+                        enabled: !update-checking && !update-downloading;
+                        clicked => { check-updates-clicked(); }
+                    }
+
+                    StudioButton {
+                        text: "Страница релизов";
+                        compact: true;
+                        clicked => { open-releases-page-clicked(); }
+                    }
+                }
+            }
+        }
+
+        // Карточка 4: Обслуживание и о программе
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        IconBrandSymbol {
+                            size: 28px;
+                            primary-color: StudioTheme.accent;
+                            secondary-color: StudioTheme.accent.brighter(0.25);
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: center;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                Text {
+                                    text: "ExplorerVision";
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 13.5px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+
+                                AiryBadge {
+                                    text: app-version-text;
+                                    accent-tint: true;
+                                }
+                            }
+
+                            Text {
+                                text: "Кэш сгенерированных иконок хранится в %APPDATA%\\ExplorerTags\\CustomIcons";
+                                font-family: StudioTheme.font-ui;
+                                font-size: 11.5px;
+                                color: StudioTheme.text-muted;
+                            }
+                        }
+                    }
+
+                    StudioButton {
+                        text: "Очистить кэш иконок";
+                        destructive: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { clear-icon-cache-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}

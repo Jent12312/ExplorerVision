@@ -24,12 +24,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
-    RegisterWindowMessageW, SendMessageTimeoutW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
-    CWPSTRUCT, GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, SMTO_ABORTIFHUNG, SWP_HIDEWINDOW, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WH_CALLWNDPROC, WINDOWPOS, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_MOVE, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, RegisterWindowMessageW, SendMessageTimeoutW, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, CWPSTRUCT, GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, SMTO_ABORTIFHUNG,
+    SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WH_CALLWNDPROC, WINDOWPOS,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_MOVE, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
 };
 
@@ -389,6 +389,7 @@ unsafe extern "system" fn enum_monitor_windows_proc(hwnd: HWND, lparam: LPARAM) 
 }
 
 unsafe fn evaluate_taskbar_state(tb_hwnd: HWND) -> (TaskbarVisualState, HighlightEdge) {
+    let _dpi = explorer_glass_core::DpiContextGuard::enter_pm_v2();
     let hmon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -570,6 +571,9 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                     }
                 });
             } else {
+                IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
+                enable_taskbar_transparent_accent(hwnd);
+                IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
                 TB_SURFACES.with(|map_cell| {
                     if let Ok(mut map) = map_cell.try_borrow_mut() {
                         if let Some(surf) = map.get_mut(&key) {
@@ -698,18 +702,18 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
                         let _ = surf.sync_position_fast(ctx, (wr.left, wr.top));
                     });
                 }
-            } else if umsg == WM_SIZE
-                || umsg == WM_SHOWWINDOW
-                || umsg == WM_DISPLAYCHANGE
-                || umsg == WM_DPICHANGED
-            {
-                let refresh_monitors = umsg == WM_DISPLAYCHANGE || umsg == WM_DPICHANGED;
+            } else if umsg == WM_DISPLAYCHANGE || umsg == WM_DPICHANGED {
+                let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
+                with_tb_surface_mut(key, |ctx, surf| {
+                    let _ = surf.refresh_wallpaper(ctx);
+                    let _ = surf.sync_window_geometry_opts(ctx, hwnd, true, true);
+                });
+                sync_taskbar_on_ui_thread(hwnd, true);
+                return res;
+            } else if umsg == WM_SIZE || umsg == WM_SHOWWINDOW {
                 let refresh_z = umsg == WM_SHOWWINDOW;
                 with_tb_surface_mut(key, |ctx, surf| {
-                    if refresh_monitors {
-                        let _ = surf.refresh_wallpaper(ctx);
-                    }
-                    let _ = surf.sync_window_geometry_opts(ctx, hwnd, refresh_z, refresh_monitors);
+                    let _ = surf.sync_window_geometry_opts(ctx, hwnd, refresh_z, false);
                 });
                 sync_taskbar_on_ui_thread(hwnd, false);
             } else if umsg == WM_SETTINGCHANGE
@@ -850,6 +854,12 @@ unsafe extern "system" fn enum_sync_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> 
 
 pub fn sync_all_taskbar_windows(force_sync: bool) {
     unsafe {
+        if let Ok(mut set) = active_taskbars_lock().lock() {
+            set.retain(|&raw| IsWindow(HWND(raw as *mut c_void)).as_bool());
+        }
+        if let Ok(mut set) = subclassed_taskbars_lock().lock() {
+            set.retain(|&raw| IsWindow(HWND(raw as *mut c_void)).as_bool());
+        }
         let _ = EnumWindows(
             Some(enum_sync_taskbar_proc),
             LPARAM(if force_sync { 1 } else { 0 }),

@@ -1,0 +1,153 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { StudioButton, StudioCard, StudioSwitch, StudioSlider, AiryBadge } from "kit/controls.slint";
+
+export component ExplorerView inherits ScrollView {
+    in-out property <bool> fx-folder-size-enabled: true;
+    in-out property <int> fx-io-load: 0;
+    in-out property <bool> fx-include-network: false;
+    in-out property <bool> fx-include-system: false;
+    in-out property <bool> fx-mix-sort: false;
+
+    in property <string> everything-status-text: "Проверка Everything...";
+    in property <string> native-hooks-status-text: "Подготовка встроенных перехватов...";
+
+    callback fx-config-changed();
+    callback clear-size-cache-clicked();
+    callback attach-explorer-hooks-clicked();
+
+    VerticalLayout {
+        width: max(320px, parent.visible-width);
+        padding-right: 10px;
+        spacing: 12px;
+        alignment: start;
+
+        // Размеры папок и производительность
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Размеры папок в колонке «Размер»";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        color: StudioTheme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    AiryBadge {
+                        text: everything-status-text;
+                        accent-tint: true;
+                        max-width: 360px;
+                    }
+                }
+
+                StudioSwitch {
+                    text: "Вычислять и показывать размер папок прямо в Проводнике Windows";
+                    checked <=> fx-folder-size-enabled;
+                    toggled(val) => { fx-config-changed(); }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: "Нагрузка на диск:";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 12px;
+                            color: StudioTheme.text-secondary;
+                            vertical-alignment: center;
+                        }
+
+                        for io_lbl[io_idx] in ["Тихий (~10%)", "Средний", "Быстрый"] : StudioButton {
+                            text: io_lbl;
+                            compact: true;
+                            selected: fx-io-load == io_idx;
+                            clicked => {
+                                fx-io-load = io_idx;
+                                fx-config-changed();
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "В тихом режиме нагрузка на диск не превышает ~10%. Крупные каталоги кэшируются на диск и не пересчитываются без изменений.";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 11px;
+                        color: StudioTheme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+
+                StudioSwitch {
+                    text: "Смешивать папки и файлы при сортировке по колонке «Размер»";
+                    checked <=> fx-mix-sort;
+                    toggled(val) => { fx-config-changed(); }
+                }
+
+                StudioSwitch {
+                    text: "Сканировать сетевые папки (UNC / сетевые диски)";
+                    checked <=> fx-include-network;
+                    toggled(val) => { fx-config-changed(); }
+                }
+
+                StudioSwitch {
+                    text: "Считать системные папки (Windows, Program Files, ProgramData)";
+                    description: "В системных каталогах сотни тысяч мелких файлов — первый анализ займёт больше времени.";
+                    checked <=> fx-include-system;
+                    toggled(val) => { fx-config-changed(); }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: StudioTheme.border-subtle;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: native-hooks-status-text;
+                        font-family: StudioTheme.font-ui;
+                        font-size: 11.5px;
+                        color: StudioTheme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+
+                        StudioButton {
+                            text: "Подключить хуки";
+                            compact: true;
+                            clicked => { attach-explorer-hooks-clicked(); }
+                        }
+
+                        StudioButton {
+                            text: "Очистить кэш размеров";
+                            compact: true;
+                            destructive: true;
+                            clicked => { clear-size-cache-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

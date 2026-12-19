@@ -13,6 +13,8 @@ pub mod shell_notify;
 pub mod storage_lock;
 pub mod tags_store;
 pub mod theme;
+pub mod updater;
+pub mod window_chrome;
 
 pub use desktop_ini::{
     apply_folder_settings, apply_folder_settings_multi, get_folder_state, read_desktop_ini,
@@ -30,7 +32,11 @@ pub use folder_size_cache::{
     extract_local_drive_root, CacheLookup, CachedFolderSizeEntry, FolderSizeCacheStore,
 };
 pub use guids::*;
-pub use icon_tint::{get_or_create_tinted_icon, tint_ico_bytes};
+pub use icon_tint::{
+    get_or_create_styled_tinted_icon, get_or_create_tinted_brand_icon, get_or_create_tinted_icon,
+    hsv_to_rgb, render_tinted_preview_rgba, rgb_to_hsv, tint_brand_ico_bytes, tint_ico_bytes,
+    CustomIconStyle,
+};
 pub use glass_ipc::{
     glass_config_path, load_glass_config, publish_glass_state, read_glass_shm_snapshot,
     save_glass_config, wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GLASS_EVENT_NAME,
@@ -48,8 +54,24 @@ pub use pe_symbols::{
     ensure_storage_symbols_resolved, extract_pe_rsds, load_cached_storage_offsets,
     system_windows_storage_path, PeDebugInfo, StorageSymbolOffsets,
 };
-pub use registry::{parse_tag_list, FolderRegistry, TaggedFolderRecord};
+pub use registry::{
+    parse_tag_list, reconcile_registry_with_disk, FolderRegistry, TaggedFolderRecord,
+};
 pub use shell_notify::notify_shell_folder_updated;
 pub use storage_lock::{atomic_write_bytes, NamedMutexGuard};
 pub use tags_store::{TagItem, TagsConfig, TagsStore};
-pub use theme::{detect_system_theme, SystemTheme};
+pub use theme::{
+    detect_system_theme, detect_theme_with_accent, read_windows_accent_rgb, AccentPreset,
+    SystemTheme,
+};
+pub use updater::{
+    check_for_updates, download_update_installer, is_newer_version, parse_semver, ReleaseInfo,
+    UpdateCheckOutcome, APP_VERSION, GITHUB_RELEASES_URL,
+};
+pub use window_chrome::{
+    apply_studio_window_chrome, begin_window_drag, begin_window_resize,
+    end_window_drag_resize_session, find_own_visible_window, find_own_window_by_title,
+    is_drag_resize_session_active, is_window_maximized, minimize_window,
+    start_window_drag_session, start_window_resize_session, toggle_maximize_window,
+    update_window_drag_session, update_window_resize_session, ResizeEdge,
+};

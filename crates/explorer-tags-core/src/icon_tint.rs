@@ -2,6 +2,14 @@ use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 
+const BRAND_TEMPLATE_ICO: &[u8] = include_bytes!("../assets/brand_folder_template.ico");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomIconStyle {
+    StandardFolder,
+    BrandSymbol,
+}
+
 /// RGB to HSL conversion.
 /// Returns (h: 0.0..360.0, s: 0.0..1.0, l: 0.0..1.0)
 pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
@@ -70,6 +78,69 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
         ((r_prime + m) * 255.0).round().clamp(0.0, 255.0) as u8,
         ((g_prime + m) * 255.0).round().clamp(0.0, 255.0) as u8,
         ((b_prime + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// RGB to HSV conversion. Returns `(h: 0..360, s: 0..1, v: 0..1)`.
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let v = max;
+    let s = if max > 1e-5 { delta / max } else { 0.0 };
+    if delta.abs() < 1e-5 {
+        return (0.0, 0.0, v);
+    }
+
+    let mut h = if (max - rf).abs() < 1e-5 {
+        ((gf - bf) / delta) % 6.0
+    } else if (max - gf).abs() < 1e-5 {
+        ((bf - rf) / delta) + 2.0
+    } else {
+        ((rf - gf) / delta) + 4.0
+    };
+
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+
+    (h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+}
+
+/// HSV to RGB conversion. `h` in `0..360`, `s` in `0..1`, `v` in `0..1`.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+
+    let (rp, gp, bp) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+
+    [
+        ((rp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((gp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((bp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
     ]
 }
 
@@ -308,4 +379,105 @@ pub fn get_or_create_tinted_icon(target_rgb: [u8; 3]) -> Result<PathBuf, String>
     fs::write(&icon_path, tinted_bytes).map_err(|e| e.to_string())?;
 
     Ok(icon_path)
+}
+
+/// Применяет HSL перекраску к встроенному фирменному шаблону ExplorerVision (без рамки).
+pub fn tint_brand_ico_bytes(target_rgb: [u8; 3]) -> Result<Vec<u8>, String> {
+    tint_ico_bytes(BRAND_TEMPLATE_ICO, target_rgb)
+}
+
+/// Получает или генерирует кастомную фирменную иконку-символ ExplorerVision целевого цвета (RGB).
+/// Кэширует в %APPDATA%\ExplorerTags\CustomIcons\brand_<HEX>.ico
+pub fn get_or_create_tinted_brand_icon(target_rgb: [u8; 3]) -> Result<PathBuf, String> {
+    let hex = format!("{:02X}{:02X}{:02X}", target_rgb[0], target_rgb[1], target_rgb[2]);
+
+    let app_dir = if let Ok(app_data) = std::env::var("APPDATA") {
+        PathBuf::from(app_data).join("ExplorerTags")
+    } else {
+        PathBuf::from(".").join("ExplorerTags")
+    };
+
+    let cache_dir = app_dir.join("CustomIcons");
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let icon_path = cache_dir.join(format!("brand_{}.ico", hex));
+    if icon_path.is_file() {
+        return Ok(icon_path);
+    }
+
+    let tinted_bytes = tint_brand_ico_bytes(target_rgb)?;
+    fs::write(&icon_path, tinted_bytes).map_err(|e| e.to_string())?;
+
+    Ok(icon_path)
+}
+
+/// Получает или генерирует кастомную иконку выбранного стиля (`StandardFolder` или `BrandSymbol`).
+pub fn get_or_create_styled_tinted_icon(
+    target_rgb: [u8; 3],
+    style: CustomIconStyle,
+) -> Result<PathBuf, String> {
+    match style {
+        CustomIconStyle::StandardFolder => get_or_create_tinted_icon(target_rgb),
+        CustomIconStyle::BrandSymbol => get_or_create_tinted_brand_icon(target_rgb),
+    }
+}
+
+/// Рендерит предпросмотр иконки в памяти (RGBA8) без записи на диск — для плавного живого колорпикера.
+pub fn render_tinted_preview_rgba(
+    target_rgb: [u8; 3],
+    style: CustomIconStyle,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let tinted_ico = match style {
+        CustomIconStyle::StandardFolder => {
+            let template_path = find_template_icon()?;
+            let template_bytes = fs::read(&template_path).map_err(|e| e.to_string())?;
+            tint_ico_bytes(&template_bytes, target_rgb)?
+        }
+        CustomIconStyle::BrandSymbol => tint_brand_ico_bytes(target_rgb)?,
+    };
+
+    let dyn_img = image::load_from_memory(&tinted_ico).map_err(|e| e.to_string())?;
+    let rgba = dyn_img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tint_brand_ico_bytes_produces_valid_ico() {
+        let bytes = tint_brand_ico_bytes([0x38, 0xBD, 0xF8]).expect("brand tint should succeed");
+        assert!(bytes.len() > 100);
+        let decoded = image::load_from_memory(&bytes).expect("generated brand ICO must decode");
+        assert!(decoded.width() >= 16);
+    }
+
+    #[test]
+    fn test_hsv_rgb_roundtrip() {
+        for rgb in [
+            [0x8B, 0x5C, 0xF6],
+            [0x38, 0xBD, 0xF8],
+            [0x10, 0xB9, 0x81],
+            [0xFF, 0x00, 0x00],
+            [0xFF, 0xFF, 0xFF],
+            [0x00, 0x00, 0x00],
+        ] {
+            let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+            let back = hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!((rgb[i] as i16 - back[i] as i16).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_render_tinted_preview_rgba_brand_symbol() {
+        let (rgba, w, h) =
+            render_tinted_preview_rgba([0x8B, 0x5C, 0xF6], CustomIconStyle::BrandSymbol)
+                .expect("in-memory preview should succeed");
+        assert!(w >= 16 && h >= 16);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
 }

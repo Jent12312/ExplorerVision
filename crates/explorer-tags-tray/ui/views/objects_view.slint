@@ -1,0 +1,418 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { IconFolder, IconFile, IconRefresh, IconOpenExternal, IconClose } from "kit/icons.slint";
+import { StudioButton, StudioCard, StudioInput, AiryBadge } from "kit/controls.slint";
+
+export struct FolderEntry {
+    path: string,
+    display_name: string,
+    parent_dir: string,
+    tag: string,
+    updated_at: string,
+    size_text: string,
+    is_dir: bool,
+}
+
+export component ObjectsView inherits VerticalLayout {
+    in property <[FolderEntry]> folders-list: [];
+    in property <[string]> tags-list: [];
+    in property <int> total-items-count: 0;
+    in property <int> total-folders-count: 0;
+    in property <int> total-files-count: 0;
+    in property <int> total-tags-count: 0;
+
+    in-out property <string> folder-search-query: "";
+    in-out property <string> folder-tag-filter: "";
+    in-out property <int> item-type-filter: 0; // 0: Все, 1: Папки, 2: Файлы
+
+    callback open-folder-clicked(string);
+    callback untag-folder-clicked(string);
+    callback refresh-folders-clicked();
+    callback folder-filter-changed(string, string, int);
+
+    spacing: 10px;
+
+    // Компактная полоса сводки
+    HorizontalLayout {
+        spacing: 8px;
+
+        StudioCard {
+            height: 46px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Всего в базе";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: total-items-count;
+                    font-family: StudioTheme.font-mono;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: StudioTheme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        StudioCard {
+            height: 46px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Папки / Файлы";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: total-folders-count + " / " + total-files-count;
+                    font-family: StudioTheme.font-mono;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        StudioCard {
+            height: 46px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Активных тегов";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: total-tags-count;
+                    font-family: StudioTheme.font-mono;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: StudioTheme.accent;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // Панель поиска и фильтров
+    HorizontalLayout {
+        spacing: 8px;
+
+        StudioInput {
+            placeholder-text: "Поиск по имени, пути или тегу...";
+            text <=> folder-search-query;
+            show-search-icon: true;
+            horizontal-stretch: 1;
+            min-width: 140px;
+            edited(txt) => {
+                folder-filter-changed(txt, folder-tag-filter, item-type-filter);
+            }
+        }
+
+        // Сегментный фильтр типа
+        Rectangle {
+            height: 32px;
+            border-radius: StudioTheme.radius-control;
+            background: StudioTheme.input-bg;
+            border-width: 1px;
+            border-color: StudioTheme.border-subtle;
+
+            HorizontalLayout {
+                padding: 3px;
+                spacing: 2px;
+
+                for type_label[t_idx] in ["Все", "Папки", "Файлы"] : Rectangle {
+                    height: 24px;
+                    border-radius: 5px;
+                    background: item-type-filter == t_idx ? StudioTheme.accent-soft : transparent;
+                    border-width: item-type-filter == t_idx ? 1px : 0px;
+                    border-color: StudioTheme.accent-border;
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            item-type-filter = t_idx;
+                            folder-filter-changed(folder-search-query, folder-tag-filter, t_idx);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: type_label;
+                            font-family: StudioTheme.font-ui;
+                            font-size: 12px;
+                            font-weight: item-type-filter == t_idx ? 600 : 400;
+                            color: item-type-filter == t_idx ? StudioTheme.text-primary : StudioTheme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        StudioButton {
+            text: "Обновить размеры";
+            clicked => { refresh-folders-clicked(); }
+        }
+    }
+
+    // Воздушные фильтр-чипсы тегов
+    HorizontalLayout {
+        spacing: 8px;
+
+        ScrollView {
+            height: 30px;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            content-height: 26px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                Rectangle {
+                    height: 25px;
+                    border-radius: 6px;
+                    background: folder-tag-filter == "" ? StudioTheme.accent-soft : transparent;
+                    border-width: 1px;
+                    border-color: folder-tag-filter == "" ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            folder-tag-filter = "";
+                            folder-filter-changed(folder-search-query, "", item-type-filter);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: "Все теги";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11.5px;
+                            font-weight: folder-tag-filter == "" ? 600 : 400;
+                            color: folder-tag-filter == "" ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                for t in tags-list : Rectangle {
+                    height: 25px;
+                    border-radius: 6px;
+                    background: folder-tag-filter == t ? StudioTheme.accent-soft : transparent;
+                    border-width: 1px;
+                    border-color: folder-tag-filter == t ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            folder-tag-filter = t;
+                            folder-filter-changed(folder-search-query, t, item-type-filter);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: t;
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11.5px;
+                            font-weight: folder-tag-filter == t ? 600 : 400;
+                            color: folder-tag-filter == t ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: "Показано: " + folders-list.length;
+            font-family: StudioTheme.font-mono;
+            font-size: 11.5px;
+            color: StudioTheme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    // Список объектов
+    StudioCard {
+        vertical-stretch: 1;
+
+        if folders-list.length == 0 : VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            padding: 28px;
+
+            Text {
+                text: "Объекты не найдены";
+                font-family: StudioTheme.font-ui;
+                font-size: 14px;
+                font-weight: 600;
+                color: StudioTheme.text-primary;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "Нажмите правой кнопкой мыши на папку или файл в Проводнике и выберите «Настроить папку...» или «Настроить теги файла...»";
+                font-family: StudioTheme.font-ui;
+                font-size: 12px;
+                color: StudioTheme.text-muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if folders-list.length > 0 : ScrollView {
+            VerticalLayout {
+                padding: 8px;
+                spacing: 5px;
+                alignment: start;
+
+                for item in folders-list : Rectangle {
+                    height: 54px;
+                    border-radius: 8px;
+                    background: touch-row.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated;
+                    border-width: 1px;
+                    border-color: touch-row.has-hover ? StudioTheme.border-strong : StudioTheme.border-subtle;
+                    clip: true;
+
+                    animate background { duration: 120ms; }
+                    animate border-color { duration: 120ms; }
+
+                    touch-row := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        // Иконка + Имя и путь
+                        HorizontalLayout {
+                            spacing: 10px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 24px;
+                                background: transparent;
+                                if item.is_dir : IconFolder {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    size: 18px;
+                                    icon-color: StudioTheme.accent;
+                                }
+                                if !item.is_dir : IconFile {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    size: 18px;
+                                    icon-color: StudioTheme.text-secondary;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+
+                                Text {
+                                    text: item.display_name != "" ? item.display_name : item.path;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: item.parent_dir != "" ? item.parent_dir : item.path;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 11px;
+                                    color: StudioTheme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // Метаданные и действия
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            if item.size_text != "" : Text {
+                                text: item.size_text;
+                                font-family: StudioTheme.font-mono;
+                                font-size: 11.5px;
+                                color: StudioTheme.text-muted;
+                                vertical-alignment: center;
+                            }
+
+                            if item.tag != "" : AiryBadge {
+                                text: item.tag;
+                                accent-tint: true;
+                                max-width: 170px;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            StudioButton {
+                                text: "Открыть";
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { open-folder-clicked(item.path); }
+                            }
+
+                            StudioButton {
+                                text: "Снять";
+                                compact: true;
+                                destructive: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { untag-folder-clicked(item.path); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

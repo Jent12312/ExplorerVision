@@ -1,4 +1,9 @@
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { IconBrandSymbol, IconCheck, IconFile } from "kit/icons.slint";
+import { AiryBadge, StudioButton, StudioCard, StudioInput } from "kit/controls.slint";
+import { StudioColorPicker } from "kit/color_picker.slint";
+import { StudioWindowFrame, WindowCaptionButtons, WindowDragArea } from "kit/window_frame.slint";
 
 export struct IconData {
     id: int,
@@ -21,84 +26,30 @@ export struct TagChipRow {
     items: [TagChipItem],
 }
 
-component FluentButton inherits Rectangle {
-    in property <string> text: "Кнопка";
-    in property <bool> primary: false;
-    in property <bool> destructive: false;
-    in property <bool> enabled: true;
-    in property <bool> dark-mode: true;
-    in property <color> accent: #8b5cf6;
-    callback clicked();
-
-    border-radius: 6px;
-    height: 32px;
-    min-width: 72px;
-    border-width: 1px;
-
-    background: !enabled ? (dark-mode ? #202022 : #f4f4f5) :
-                primary ? (touch.pressed ? accent.darker(0.25) : (touch.has-hover ? accent.brighter(0.15) : accent)) :
-                destructive ? (touch.pressed ? (dark-mode ? #4a1c1c : #fecaca) : (touch.has-hover ? (dark-mode ? #361717 : #fee2e2) : transparent)) :
-                (touch.pressed ? (dark-mode ? #323236 : #e4e4e7) : (touch.has-hover ? (dark-mode ? #2e2e33 : #f4f4f5) : (dark-mode ? #252528 : #ffffff)));
-
-    border-color: !enabled ? (dark-mode ? #2a2a2d : #e4e4e7) :
-                  primary ? accent :
-                  destructive ? (dark-mode ? #522020 : #fca5a5) :
-                  (touch.has-hover ? (dark-mode ? #42424a : #a1a1aa) : (dark-mode ? #323236 : #d4d4d8));
-
-    animate background { duration: 140ms; }
-    animate border-color { duration: 140ms; }
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-    }
-
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        alignment: center;
-
-        Text {
-            text: root.text;
-            font-size: 13px;
-            font-weight: root.primary ? 600 : 400;
-            color: !root.enabled ? #71717a :
-                   root.primary ? #ffffff :
-                   root.destructive ? (dark-mode ? #f87171 : #b91c1c) :
-                   (dark-mode ? (touch.has-hover ? #ffffff : #d4d4d8) : (touch.has-hover ? #09090b : #27272a));
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-}
-
 export component AppWindow inherits Window {
     title: "ExplorerVision";
     icon: @image-url("../../../assets/brand/logo-256.png");
-    preferred-width: 700px;
-    preferred-height: 590px;
-    min-width: 540px;
-    min-height: 490px;
+    no-frame: true;
+    preferred-width: file-only-mode ? 560px : 860px;
+    preferred-height: file-only-mode ? 490px : 640px;
+    min-width: 520px;
+    min-height: 460px;
+    background: transparent;
     default-font-family: "Segoe UI Variable, Segoe UI, sans-serif";
 
     in-out property <bool> dark-mode: true;
     in-out property <color> accent-color: #8b5cf6;
 
-    background: dark-mode ? #18181b : #f8fafc;
-
-    property <color> bg-panel: dark-mode ? #202024 : #ffffff;
-    property <color> bg-card: dark-mode ? #26262b : #f4f4f5;
-    property <color> border-subtle: dark-mode ? #2d2d34 : #e4e4e7;
-    property <color> border-card: dark-mode ? #34343c : #d4d4d8;
-    property <color> text-primary: dark-mode ? #f4f4f5 : #09090b;
-    property <color> text-secondary: dark-mode ? #d4d4d8 : #3f3f46;
-    property <color> text-muted: dark-mode ? #8e8e98 : #71717a;
+    changed dark-mode => { StudioTheme.dark-mode = dark-mode; }
+    changed accent-color => { StudioTheme.accent = accent-color; }
 
     in property <string> folder-name: "Папка";
+    in property <string> folder-path-hint: "";
     in property <int> folder-count: 1;
     in property <string> current-tag: "";
     in property <bool> has-selection: true;
     in property <bool> file-only-mode: false;
+    in property <[IconRow]> brand-rows: [];
     in property <[IconRow]> icon-rows: [];
     in property <[TagChipRow]> tag-rows: [];
     in-out property <int> selected-icon-index: -1;
@@ -107,651 +58,1202 @@ export component AppWindow inherits Window {
     in-out property <bool> has-selected-tags: false;
 
     in-out property <bool> show-custom-color: false;
+    in-out property <int> custom-icon-style: 0; // 0: Папка Windows, 1: Символ ExplorerVision
+
+    // Состояние встроенного студийного HSV-пикера
+    in-out property <float> picker-hue: 258.0;
+    in-out property <float> picker-sat: 0.63;
+    in-out property <float> picker-val: 0.96;
     in-out property <string> custom-color-hex: "8B5CF6";
+    in property <color> picker-hue-color: #7c3aed;
+    in property <color> picker-current-color: #8b5cf6;
+    in property <int> picker-rgb-r: 139;
+    in property <int> picker-rgb-g: 92;
+    in property <int> picker-rgb-b: 246;
     in property <bool> custom-color-active: false;
 
-    in-out property <bool> show-new-tag-dialog: false;
+    // Улучшенное управление тегами
+    in-out property <string> tag-search-query: "";
+    in-out property <bool> show-new-tag-inline: false;
     in-out property <string> new-tag-input: "";
     in-out property <string> new-tag-color-input: "";
+    in-out property <bool> manage-tags-mode: false;
+    in-out property <string> editing-tag-name: "";
 
-    out property <length> visible-grid-width: root.width - 32px;
-    in property <length> card-width: 135px;
+    out property <length> visible-grid-width: file-only-mode ? (root.width - 52px) : max(260px, root.width - 280px);
+    in property <length> card-width: 130px;
 
+    // Оконная хромировка
+    callback window-drag-started();
+    callback window-drag-moved();
+    callback window-drag-ended();
+    callback window-resize-started(int);
+    callback window-resize-moved();
+    callback window-resize-ended();
+    callback window-minimize();
+
+    // Действия
     callback select-folder-clicked();
     callback select-file-clicked();
     callback icon-selected(int);
-    callback custom-color-selected(string);
-    callback generate-color-clicked(string);
-    callback open-system-color-picker();
+    callback hsv-changing(float, float, float);
+    callback hsv-committed(float, float, float);
+    callback hex-submitted(string);
+    callback custom-icon-style-changed(int);
     callback tag-toggled(string);
-    callback apply-clicked(int); // icon-id (выбранные теги читаются на стороне Rust)
+    callback tag-search-changed(string);
+    callback update-tag-color-clicked(string, string);
+    callback delete-single-tag-clicked(string);
+    callback apply-clicked(int);
     callback remove-tag-clicked();
     callback remove-color-clicked();
     callback reset-all-clicked();
     callback cancel-clicked();
     callback add-tag-confirmed(string, string);
-    callback delete-selected-tags-clicked();
 
-    VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
+    StudioWindowFrame {
+        width: 100%;
+        height: 100%;
+        maximized: false;
+        resizable: true;
+        resize-started(edge) => { root.window-resize-started(edge); }
+        resize-moved => { root.window-resize-moved(); }
+        resize-ended => { root.window-resize-ended(); }
 
-        // --- 1. Шапка: Живой интерактивный предпросмотр ---
-        HorizontalLayout {
-            spacing: 14px;
-            alignment: space-between;
+        FocusScope {
+            width: 100%;
+            height: 100%;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    if (root.show-new-tag-inline) {
+                        root.show-new-tag-inline = false;
+                        return accept;
+                    }
+                    if (root.manage-tags-mode) {
+                        root.manage-tags-mode = false;
+                        root.editing-tag-name = "";
+                        return accept;
+                    }
+                    root.cancel-clicked();
+                    return accept;
+                }
+                if (event.text == Key.Return && !root.show-new-tag-inline && !root.manage-tags-mode) {
+                    root.apply-clicked(root.selected-icon-index);
+                    return accept;
+                }
+                return reject;
+            }
 
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                horizontal-stretch: 1;
-                min-width: 0px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
 
-                if !file-only-mode : Rectangle {
-                    width: 48px;
-                    height: 48px;
-                    border-radius: 8px;
-                    background: bg-card;
-                    border-width: 1px;
-                    border-color: border-card;
+                // --- 1. Интегрированная перетаскиваемая шапка (34px) ---
+                Rectangle {
+                    height: 34px;
+                    background: transparent;
 
-                    Image {
-                        source: preview-folder-icon;
-                        width: 36px;
-                        height: 36px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                spacing: 8px;
+                                alignment: start;
+
+                                IconBrandSymbol {
+                                    size: 18px;
+                                    primary-color: StudioTheme.accent;
+                                    secondary-color: StudioTheme.accent.brighter(0.25);
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                Text {
+                                    text: file-only-mode ? "Настройка тегов файла" : "Настройка объекта";
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: "ExplorerVision";
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 11.5px;
+                                    color: StudioTheme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            WindowDragArea {
+                                drag-started => { root.window-drag-started(); }
+                                drag-moved => { root.window-drag-moved(); }
+                                drag-ended => { root.window-drag-ended(); }
+                            }
+                        }
+
+                        WindowCaptionButtons {
+                            show-maximize: false;
+                            minimize-clicked => { root.window-minimize(); }
+                            close-clicked => { root.cancel-clicked(); }
+                        }
                     }
                 }
 
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 4px;
-                    horizontal-stretch: 1;
-                    min-width: 0px;
+                // --- 2A. Режим папок: Split Studio Card (2 колонки) ---
+                if !file-only-mode : HorizontalLayout {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    spacing: 12px;
+
+                    // Левая колонка: Витрина объекта (220px)
+                    StudioCard {
+                        width: 220px;
+                        elevated: true;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    alignment: center;
+
+                                    Rectangle {
+                                        width: 96px;
+                                        height: 96px;
+                                        border-radius: 16px;
+                                        background: @radial-gradient(circle, StudioTheme.accent.with-alpha(0.22) 0%, transparent 72%);
+                                        border-width: 1px;
+                                        border-color: StudioTheme.border-subtle;
+
+                                        Image {
+                                            source: preview-folder-icon;
+                                            width: 68px;
+                                            height: 68px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: folder-count > 1 ? "Выделено объектов: " + folder-count : folder-name;
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        color: StudioTheme.text-primary;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    if folder-path-hint != "" : Text {
+                                        text: folder-path-hint;
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 11px;
+                                        color: StudioTheme.text-muted;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if !has-selection : VerticalLayout {
+                                    spacing: 6px;
+
+                                    StudioButton {
+                                        text: "Выбрать папку...";
+                                        compact: true;
+                                        clicked => { select-folder-clicked(); }
+                                    }
+
+                                    StudioButton {
+                                        text: "Выбрать файл...";
+                                        compact: true;
+                                        clicked => { select-file-clicked(); }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: StudioTheme.border-subtle;
+                                }
+
+                                VerticalLayout {
+                                    spacing: 5px;
+
+                                    Text {
+                                        text: preview-tag-name != "" ? "Выбранные теги" : "Текущие теги";
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: StudioTheme.text-muted;
+                                    }
+
+                                    if preview-tag-name != "" : AiryBadge {
+                                        text: preview-tag-name;
+                                        accent-tint: true;
+                                    }
+
+                                    if preview-tag-name == "" : Text {
+                                        text: current-tag != "" ? current-tag : "Не назначены";
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 11.5px;
+                                        color: StudioTheme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+
+                                StudioButton {
+                                    text: "Снять цвет";
+                                    compact: true;
+                                    clicked => { remove-color-clicked(); }
+                                }
+
+                                StudioButton {
+                                    text: "Снять теги";
+                                    compact: true;
+                                    clicked => { remove-tag-clicked(); }
+                                }
+
+                                StudioButton {
+                                    text: "Сбросить всё";
+                                    compact: true;
+                                    destructive: true;
+                                    clicked => { reset-all-clicked(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Правая колонка: Оформление папки + Теги
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        min-height: 0px;
+                        spacing: 10px;
+
+                        // Заголовок + сегментный переключатель
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "Оформление папки";
+                                font-family: StudioTheme.font-ui;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: StudioTheme.text-primary;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                height: 30px;
+                                border-radius: StudioTheme.radius-control;
+                                background: StudioTheme.input-bg;
+                                border-width: 1px;
+                                border-color: StudioTheme.border-subtle;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 3px;
+
+                                    for mode_lbl[m_idx] in ["Иконки", "Свой цвет (RGB)"] : Rectangle {
+                                        height: 22px;
+                                        border-radius: 5px;
+                                        background: (show-custom-color ? 1 : 0) == m_idx ? StudioTheme.accent-soft : transparent;
+                                        border-width: (show-custom-color ? 1 : 0) == m_idx ? 1px : 0px;
+                                        border-color: StudioTheme.accent-border;
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                show-custom-color = (m_idx == 1);
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 11px;
+                                            padding-right: 11px;
+                                            alignment: center;
+
+                                            Text {
+                                                text: mode_lbl;
+                                                font-family: StudioTheme.font-ui;
+                                                font-size: 11.5px;
+                                                font-weight: (show-custom-color ? 1 : 0) == m_idx ? 600 : 400;
+                                                color: (show-custom-color ? 1 : 0) == m_idx ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Панель выбора иконок или встроенного HSV-пикера
+                        StudioCard {
+                            vertical-stretch: 1;
+                            min-height: 0px;
+
+                            if show-custom-color : VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    alignment: center;
+
+                                    Rectangle {
+                                        height: 30px;
+                                        border-radius: StudioTheme.radius-control;
+                                        background: StudioTheme.input-bg;
+                                        border-width: 1px;
+                                        border-color: StudioTheme.border-subtle;
+
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 3px;
+
+                                            for st_lbl[s_idx] in ["Папка Windows", "Символ ExplorerVision"] : Rectangle {
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: custom-icon-style == s_idx ? StudioTheme.accent-soft : transparent;
+                                                border-width: custom-icon-style == s_idx ? 1px : 0px;
+                                                border-color: StudioTheme.accent-border;
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        custom-icon-style = s_idx;
+                                                        custom-icon-style-changed(s_idx);
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 12px;
+                                                    alignment: center;
+
+                                                    Text {
+                                                        text: st_lbl;
+                                                        font-family: StudioTheme.font-ui;
+                                                        font-size: 11.5px;
+                                                        font-weight: custom-icon-style == s_idx ? 600 : 400;
+                                                        color: custom-icon-style == s_idx ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                StudioColorPicker {
+                                    hue <=> picker-hue;
+                                    sat <=> picker-sat;
+                                    val <=> picker-val;
+                                    hex-text <=> custom-color-hex;
+                                    hue-color: picker-hue-color;
+                                    current-color: picker-current-color;
+                                    rgb-r: picker-rgb-r;
+                                    rgb-g: picker-rgb-g;
+                                    rgb-b: picker-rgb-b;
+                                    hsv-changing(h, s, v) => { root.hsv-changing(h, s, v); }
+                                    hsv-committed(h, s, v) => { root.hsv-committed(h, s, v); }
+                                    hex-submitted(hex) => { root.hex-submitted(hex); }
+                                }
+                            }
+
+                            if !show-custom-color : ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    if brand-rows.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: "Фирменные ExplorerVision";
+                                            font-family: StudioTheme.font-ui;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: StudioTheme.text-muted;
+                                        }
+
+                                        for brow in brand-rows : HorizontalLayout {
+                                            spacing: 6px;
+
+                                            for bicon in brow.items : Rectangle {
+                                                height: 42px;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                border-radius: 7px;
+                                                background: selected-icon-index == bicon.id ? StudioTheme.accent-soft :
+                                                            (touch-brand.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated);
+                                                border-width: 1px;
+                                                border-color: selected-icon-index == bicon.id ? StudioTheme.accent :
+                                                              (touch-brand.has-hover ? StudioTheme.border-strong : StudioTheme.border-subtle);
+
+                                                touch-brand := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        if selected-icon-index == bicon.id {
+                                                            selected-icon-index = -1;
+                                                        } else {
+                                                            selected-icon-index = bicon.id;
+                                                        }
+                                                        icon-selected(selected-icon-index);
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 8px;
+                                                    alignment: start;
+
+                                                    Image {
+                                                        source: bicon.image;
+                                                        width: 26px;
+                                                        height: 26px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        image-fit: contain;
+                                                    }
+
+                                                    Text {
+                                                        text: bicon.title;
+                                                        font-family: StudioTheme.font-ui;
+                                                        font-size: 11.5px;
+                                                        font-weight: selected-icon-index == bicon.id ? 600 : 500;
+                                                        color: selected-icon-index == bicon.id ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 1px;
+                                            background: StudioTheme.border-subtle;
+                                        }
+
+                                        Text {
+                                            text: "Классические папки";
+                                            font-family: StudioTheme.font-ui;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: StudioTheme.text-muted;
+                                        }
+                                    }
+
+                                    for row in icon-rows : HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        for icon in row.items : Rectangle {
+                                            height: 40px;
+                                            width: root.card-width;
+                                            border-radius: 7px;
+                                            background: selected-icon-index == icon.id ? StudioTheme.accent-soft :
+                                                        (touch-icon.pressed ? StudioTheme.pressed-bg : (touch-icon.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated));
+                                            border-width: 1px;
+                                            border-color: selected-icon-index == icon.id ? StudioTheme.accent :
+                                                          (touch-icon.has-hover ? StudioTheme.border-strong : StudioTheme.border-subtle);
+
+                                            touch-icon := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    if selected-icon-index == icon.id {
+                                                        selected-icon-index = -1;
+                                                    } else {
+                                                        selected-icon-index = icon.id;
+                                                    }
+                                                    icon-selected(selected-icon-index);
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 7px;
+                                                spacing: 7px;
+                                                alignment: start;
+
+                                                Image {
+                                                    source: icon.image;
+                                                    width: 26px;
+                                                    height: 26px;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+
+                                                Text {
+                                                    text: icon.title;
+                                                    font-family: StudioTheme.font-ui;
+                                                    font-size: 11.5px;
+                                                    font-weight: selected-icon-index == icon.id ? 600 : 500;
+                                                    color: selected-icon-index == icon.id ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Секция тегов проекта (поиск, реальные цвета, создание, управление)
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: manage-tags-mode ? "Управление словарём" : "Теги проекта";
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+
+                                StudioInput {
+                                    text <=> tag-search-query;
+                                    placeholder-text: "Поиск тега...";
+                                    show-search-icon: true;
+                                    height: 28px;
+                                    horizontal-stretch: 1;
+                                    edited(q) => { root.tag-search-changed(q); }
+                                }
+
+                                StudioButton {
+                                    text: show-new-tag-inline ? "Скрыть" : "+ Новый";
+                                    compact: true;
+                                    selected: show-new-tag-inline;
+                                    clicked => {
+                                        manage-tags-mode = false;
+                                        editing-tag-name = "";
+                                        new-tag-input = "";
+                                        new-tag-color-input = "";
+                                        show-new-tag-inline = !show-new-tag-inline;
+                                    }
+                                }
+
+                                StudioButton {
+                                    text: manage-tags-mode ? "Готово" : "Настроить";
+                                    compact: true;
+                                    selected: manage-tags-mode;
+                                    clicked => {
+                                        show-new-tag-inline = false;
+                                        manage-tags-mode = !manage-tags-mode;
+                                        if (!manage-tags-mode) {
+                                            editing-tag-name = "";
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Инлайн-создание тега с 8 визуальными свотчами
+                            if show-new-tag-inline : StudioCard {
+                                elevated: true;
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        StudioInput {
+                                            text <=> new-tag-input;
+                                            placeholder-text: "Название нового тега...";
+                                            height: 28px;
+                                            horizontal-stretch: 1;
+                                            accepted(txt) => {
+                                                if txt != "" {
+                                                    show-new-tag-inline = false;
+                                                    add-tag-confirmed(txt, new-tag-color-input);
+                                                }
+                                            }
+                                        }
+
+                                        StudioInput {
+                                            prefix-text: "#";
+                                            text <=> new-tag-color-input;
+                                            placeholder-text: "HEX";
+                                            monospace: true;
+                                            height: 28px;
+                                            width: 86px;
+                                        }
+
+                                        StudioButton {
+                                            text: "Создать";
+                                            primary: true;
+                                            compact: true;
+                                            clicked => {
+                                                if new-tag-input != "" {
+                                                    show-new-tag-inline = false;
+                                                    add-tag-confirmed(new-tag-input, new-tag-color-input);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: "Цвет:";
+                                            font-size: 11px;
+                                            color: StudioTheme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+
+                                        for hex in ["8B5CF6", "6366F1", "38BDF8", "10B981", "F59E0B", "EF4444", "EC4899", "64748B"] : Rectangle {
+                                            width: 20px;
+                                            height: 20px;
+                                            border-radius: 5px;
+                                            background: transparent;
+                                            border-width: new-tag-color-input == hex ? 1.5px : 1px;
+                                            border-color: new-tag-color-input == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+                                            Rectangle {
+                                                x: 3px;
+                                                y: 3px;
+                                                width: 14px;
+                                                height: 14px;
+                                                border-radius: 3px;
+                                                background: hex == "8B5CF6" ? #8b5cf6 :
+                                                            hex == "6366F1" ? #6366f1 :
+                                                            hex == "38BDF8" ? #38bdf8 :
+                                                            hex == "10B981" ? #10b981 :
+                                                            hex == "F59E0B" ? #f59e0b :
+                                                            hex == "EF4444" ? #ef4444 :
+                                                            hex == "EC4899" ? #ec4899 : #64748b;
+                                            }
+
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { new-tag-color-input = hex; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Инлайн-редактор выбранного тега в режиме «Настроить»
+                            if manage-tags-mode : StudioCard {
+                                elevated: true;
+
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 8px;
+
+                                    if editing-tag-name == "" : Text {
+                                        text: "Нажмите на любой тег ниже, чтобы изменить его цвет или удалить из словаря";
+                                        font-size: 11.5px;
+                                        color: StudioTheme.text-muted;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+
+                                    if editing-tag-name != "" : HorizontalLayout {
+                                        spacing: 8px;
+                                        horizontal-stretch: 1;
+
+                                        Text {
+                                            text: editing-tag-name;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: StudioTheme.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: start;
+
+                                            for hex in ["8B5CF6", "6366F1", "38BDF8", "10B981", "F59E0B", "EF4444", "EC4899", "64748B"] : Rectangle {
+                                                width: 20px;
+                                                height: 20px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: StudioTheme.border-subtle;
+
+                                                Rectangle {
+                                                    x: 3px;
+                                                    y: 3px;
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    border-radius: 3px;
+                                                    background: hex == "8B5CF6" ? #8b5cf6 :
+                                                                hex == "6366F1" ? #6366f1 :
+                                                                hex == "38BDF8" ? #38bdf8 :
+                                                                hex == "10B981" ? #10b981 :
+                                                                hex == "F59E0B" ? #f59e0b :
+                                                                hex == "EF4444" ? #ef4444 :
+                                                                hex == "EC4899" ? #ec4899 : #64748b;
+                                                }
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.update-tag-color-clicked(editing-tag-name, hex);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        StudioButton {
+                                            text: "Без цвета";
+                                            compact: true;
+                                            clicked => {
+                                                root.update-tag-color-clicked(editing-tag-name, "");
+                                            }
+                                        }
+
+                                        StudioButton {
+                                            text: "Удалить";
+                                            compact: true;
+                                            destructive: true;
+                                            clicked => {
+                                                let target = editing-tag-name;
+                                                editing-tag-name = "";
+                                                root.delete-single-tag-clicked(target);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            StudioCard {
+                                height: 92px;
+
+                                ScrollView {
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        for crow in tag-rows : HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            for chip in crow.items : Rectangle {
+                                                height: 28px;
+                                                border-radius: 6px;
+                                                background: manage-tags-mode && editing-tag-name == chip.name ? StudioTheme.accent-soft :
+                                                            (chip.selected ? (chip.has-color ? chip.chip-color.with-alpha(0.20) : StudioTheme.accent-soft) : transparent);
+                                                border-width: 1px;
+                                                border-color: manage-tags-mode && editing-tag-name == chip.name ? StudioTheme.accent :
+                                                              (chip.selected ? (chip.has-color ? chip.chip-color : StudioTheme.accent) : StudioTheme.border-subtle);
+
+                                                animate border-color { duration: 120ms; }
+                                                animate background { duration: 120ms; }
+
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        if (manage-tags-mode) {
+                                                            editing-tag-name = chip.name;
+                                                        } else {
+                                                            tag-toggled(chip.name);
+                                                        }
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 10px;
+                                                    spacing: 6px;
+                                                    alignment: center;
+
+                                                    if chip.has-color : Rectangle {
+                                                        width: 4px;
+                                                        height: 14px;
+                                                        y: (parent.height - 14px) / 2;
+                                                        border-radius: 2px;
+                                                        background: chip.chip-color;
+                                                    }
+
+                                                    if chip.selected && !manage-tags-mode : IconCheck {
+                                                        size: 11px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        icon-color: chip.has-color ? chip.chip-color : StudioTheme.accent;
+                                                    }
+
+                                                    Text {
+                                                        text: chip.name;
+                                                        font-family: StudioTheme.font-ui;
+                                                        font-size: 12px;
+                                                        font-weight: chip.selected || (manage-tags-mode && editing-tag-name == chip.name) ? 600 : 400;
+                                                        color: chip.selected || (manage-tags-mode && editing-tag-name == chip.name) ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- 2B. Режим только файлов: Компактная студийная карточка ---
+                if file-only-mode : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+
+                    StudioCard {
+                        elevated: true;
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+
+                                IconFile {
+                                    size: 20px;
+                                    icon-color: StudioTheme.accent;
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+
+                                    Text {
+                                        text: folder-count > 1 ? "Выделено файлов: " + folder-count : folder-name;
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 13.5px;
+                                        font-weight: 600;
+                                        color: StudioTheme.text-primary;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: preview-tag-name != "" ? preview-tag-name : (current-tag != "" ? current-tag : "Теги не назначены");
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 11.5px;
+                                        color: preview-tag-name != "" ? StudioTheme.accent : StudioTheme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                StudioButton {
+                                    text: "Снять теги";
+                                    compact: true;
+                                    clicked => { remove-tag-clicked(); }
+                                }
+
+                                StudioButton {
+                                    text: "Сбросить всё";
+                                    compact: true;
+                                    destructive: true;
+                                    clicked => { reset-all-clicked(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: manage-tags-mode ? "Управление словарём" : "Теги файла";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            color: StudioTheme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        StudioInput {
+                            text <=> tag-search-query;
+                            placeholder-text: "Поиск тега...";
+                            show-search-icon: true;
+                            height: 28px;
+                            horizontal-stretch: 1;
+                            edited(q) => { root.tag-search-changed(q); }
+                        }
+
+                        StudioButton {
+                            text: show-new-tag-inline ? "Скрыть" : "+ Новый";
+                            compact: true;
+                            selected: show-new-tag-inline;
+                            clicked => {
+                                manage-tags-mode = false;
+                                editing-tag-name = "";
+                                new-tag-input = "";
+                                new-tag-color-input = "";
+                                show-new-tag-inline = !show-new-tag-inline;
+                            }
+                        }
+
+                        StudioButton {
+                            text: manage-tags-mode ? "Готово" : "Настроить";
+                            compact: true;
+                            selected: manage-tags-mode;
+                            clicked => {
+                                show-new-tag-inline = false;
+                                manage-tags-mode = !manage-tags-mode;
+                                if (!manage-tags-mode) {
+                                    editing-tag-name = "";
+                                }
+                            }
+                        }
+                    }
+
+                    if show-new-tag-inline : StudioCard {
+                        elevated: true;
+
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            StudioInput {
+                                text <=> new-tag-input;
+                                placeholder-text: "Название тега...";
+                                height: 28px;
+                                horizontal-stretch: 1;
+                                accepted(txt) => {
+                                    if txt != "" {
+                                        show-new-tag-inline = false;
+                                        add-tag-confirmed(txt, new-tag-color-input);
+                                    }
+                                }
+                            }
+
+                            StudioInput {
+                                prefix-text: "#";
+                                text <=> new-tag-color-input;
+                                placeholder-text: "HEX";
+                                monospace: true;
+                                height: 28px;
+                                width: 86px;
+                            }
+
+                            StudioButton {
+                                text: "Создать";
+                                primary: true;
+                                compact: true;
+                                clicked => {
+                                    if new-tag-input != "" {
+                                        show-new-tag-inline = false;
+                                        add-tag-confirmed(new-tag-input, new-tag-color-input);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if manage-tags-mode : StudioCard {
+                        elevated: true;
+
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+
+                            if editing-tag-name == "" : Text {
+                                text: "Нажмите на любой тег ниже для настройки цвета или удаления";
+                                font-size: 11.5px;
+                                color: StudioTheme.text-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if editing-tag-name != "" : HorizontalLayout {
+                                spacing: 8px;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: editing-tag-name;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                for hex in ["8B5CF6", "6366F1", "38BDF8", "10B981", "F59E0B", "EF4444"] : Rectangle {
+                                    width: 20px;
+                                    height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    Rectangle {
+                                        x: 3px;
+                                        y: 3px;
+                                        width: 14px;
+                                        height: 14px;
+                                        border-radius: 3px;
+                                        background: hex == "8B5CF6" ? #8b5cf6 :
+                                                    hex == "6366F1" ? #6366f1 :
+                                                    hex == "38BDF8" ? #38bdf8 :
+                                                    hex == "10B981" ? #10b981 :
+                                                    hex == "F59E0B" ? #f59e0b : #ef4444;
+                                    }
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.update-tag-color-clicked(editing-tag-name, hex); }
+                                    }
+                                }
+
+                                StudioButton {
+                                    text: "Удалить";
+                                    compact: true;
+                                    destructive: true;
+                                    clicked => {
+                                        let target = editing-tag-name;
+                                        editing-tag-name = "";
+                                        root.delete-single-tag-clicked(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    StudioCard {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                for crow in tag-rows : HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    for chip in crow.items : Rectangle {
+                                        height: 28px;
+                                        border-radius: 6px;
+                                        background: manage-tags-mode && editing-tag-name == chip.name ? StudioTheme.accent-soft :
+                                                    (chip.selected ? (chip.has-color ? chip.chip-color.with-alpha(0.20) : StudioTheme.accent-soft) : transparent);
+                                        border-width: 1px;
+                                        border-color: manage-tags-mode && editing-tag-name == chip.name ? StudioTheme.accent :
+                                                      (chip.selected ? (chip.has-color ? chip.chip-color : StudioTheme.accent) : StudioTheme.border-subtle);
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (manage-tags-mode) {
+                                                    editing-tag-name = chip.name;
+                                                } else {
+                                                    tag-toggled(chip.name);
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+                                            alignment: center;
+
+                                            if chip.has-color : Rectangle {
+                                                width: 4px;
+                                                height: 14px;
+                                                y: (parent.height - 14px) / 2;
+                                                border-radius: 2px;
+                                                background: chip.chip-color;
+                                            }
+
+                                            if chip.selected && !manage-tags-mode : IconCheck {
+                                                size: 11px;
+                                                y: (parent.height - self.height) / 2;
+                                                icon-color: chip.has-color ? chip.chip-color : StudioTheme.accent;
+                                            }
+
+                                            Text {
+                                                text: chip.name;
+                                                font-family: StudioTheme.font-ui;
+                                                font-size: 12px;
+                                                font-weight: chip.selected || (manage-tags-mode && editing-tag-name == chip.name) ? 600 : 400;
+                                                color: chip.selected || (manage-tags-mode && editing-tag-name == chip.name) ? StudioTheme.text-primary : StudioTheme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- 3. Подвал: подсказка клавиш и кнопки действий ---
+                HorizontalLayout {
+                    spacing: 10px;
 
                     Text {
-                        text: folder-count > 1 ? "Выделено объектов: " + folder-count : folder-name;
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: text-primary;
+                        text: "Enter — Применить / Esc — Закрыть";
+                        font-family: StudioTheme.font-mono;
+                        font-size: 11px;
+                        color: StudioTheme.text-muted;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
                         overflow: elide;
                     }
 
                     HorizontalLayout {
                         spacing: 8px;
-                        alignment: start;
-                        min-width: 0px;
 
-                        if preview-tag-name != "" : Rectangle {
-                            border-radius: 4px;
-                            background: transparent;
-                            border-width: 1px;
-                            border-color: accent-color;
-
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                padding-top: 1px;
-                                padding-bottom: 2px;
-
-                                Text {
-                                    text: preview-tag-name;
-                                    font-size: 11px;
-                                    font-weight: 500;
-                                    color: accent-color;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                }
-                            }
+                        StudioButton {
+                            text: "Отмена";
+                            clicked => { cancel-clicked(); }
                         }
 
-                        if preview-tag-name == "" : Text {
-                            text: current-tag != "" ? "Текущие теги: " + current-tag : "Теги не назначены";
-                            font-size: 12px;
-                            color: text-muted;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
-
-            if has-selection : HorizontalLayout {
-                spacing: 6px;
-                alignment: center;
-
-                Image {
-                    source: @image-url("../../../assets/brand/logo-64.png");
-                    width: 18px;
-                    height: 18px;
-                    image-fit: contain;
-                }
-
-                Text {
-                    text: "ExplorerVision";
-                    font-size: 12px;
-                    font-weight: 600;
-                    color: text-muted;
-                    vertical-alignment: center;
-                }
-            }
-
-            if !has-selection : HorizontalLayout {
-                spacing: 8px;
-
-                FluentButton {
-                    text: "Выбрать папку...";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { select-folder-clicked(); }
-                }
-
-                FluentButton {
-                    text: "Выбрать файл...";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { select-file-clicked(); }
-                }
-            }
-        }
-
-        Rectangle {
-            height: 1px;
-            background: border-subtle;
-        }
-
-        // --- 2. Блок: Выбор цвета папки (скрыт при выделении только файлов) ---
-        if !file-only-mode : VerticalLayout {
-            spacing: 8px;
-            vertical-stretch: 1;
-
-            HorizontalLayout {
-                alignment: space-between;
-
-                Text {
-                    text: "Цвет папки:";
-                    font-size: 13px;
-                    font-weight: 500;
-                    color: text-secondary;
-                    vertical-alignment: center;
-                }
-
-                FluentButton {
-                    text: show-custom-color ? "Стандартные иконки" : "Свой цвет (RGB)";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => {
-                        show-custom-color = !show-custom-color;
-                    }
-                }
-            }
-
-            scroll-rect := Rectangle {
-                background: bg-panel;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: border-subtle;
-                clip: true;
-
-                if show-custom-color : VerticalLayout {
-                    padding: 14px;
-                    spacing: 12px;
-                    alignment: start;
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: center;
-
-                        FluentButton {
-                            text: "Палитра Windows...";
+                        StudioButton {
+                            text: "Применить";
                             primary: true;
-                            dark-mode: dark-mode;
-                            accent: accent-color;
-                            clicked => {
-                                root.open-system-color-picker();
-                            }
-                        }
-
-                        Rectangle {
-                            width: 32px;
-                            height: 32px;
-                            border-radius: 6px;
-                            background: @linear-gradient(90deg, #ef4444 0%, #f59e0b 25%, #10b981 50%, #3b82f6 75%, #8b5cf6 100%);
-                            border-width: 1px;
-                            border-color: border-card;
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 6px;
-                        alignment: center;
-
-                        Text {
-                            text: "Готовые оттенки:";
-                            font-size: 12px;
-                            color: text-muted;
-                            horizontal-alignment: center;
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: center;
-                            for hex in ["EF4444", "F97316", "F59E0B", "10B981", "06B6D4", "0EA5E9", "3B82F6", "8B5CF6"] : Rectangle {
-                                width: 26px;
-                                height: 26px;
-                                border-radius: 6px;
-                                border-width: custom-color-hex == hex ? 2px : 1px;
-                                border-color: custom-color-hex == hex ? text-primary : border-card;
-
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: hex == "EF4444" ? #ef4444 :
-                                                hex == "F97316" ? #f97316 :
-                                                hex == "F59E0B" ? #f59e0b :
-                                                hex == "10B981" ? #10b981 :
-                                                hex == "06B6D4" ? #06b6d4 :
-                                                hex == "0EA5E9" ? #0ea5e9 :
-                                                hex == "3B82F6" ? #3b82f6 : #8b5cf6;
-                                }
-
-                                TouchArea {
-                                    clicked => {
-                                        custom-color-hex = hex;
-                                        custom-color-selected(hex);
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: center;
-                            for hex in ["FB7185", "FDBA74", "A3E635", "6EE7B7", "67E8F9", "C4B5FD", "F472B6", "E879F9"] : Rectangle {
-                                width: 26px;
-                                height: 26px;
-                                border-radius: 6px;
-                                border-width: custom-color-hex == hex ? 2px : 1px;
-                                border-color: custom-color-hex == hex ? text-primary : border-card;
-
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: hex == "FB7185" ? #fb7185 :
-                                                hex == "FDBA74" ? #fdba74 :
-                                                hex == "A3E635" ? #a3e635 :
-                                                hex == "6EE7B7" ? #6ee7b7 :
-                                                hex == "67E8F9" ? #67e8f9 :
-                                                hex == "C4B5FD" ? #c4b5fd :
-                                                hex == "F472B6" ? #f472b6 : #e879f9;
-                                }
-
-                                TouchArea {
-                                    clicked => {
-                                        custom-color-hex = hex;
-                                        custom-color-selected(hex);
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: center;
-                            for hex in ["991B1B", "C2410C", "4D7C0F", "065F46", "3730A3", "581C87", "78350F", "475569"] : Rectangle {
-                                width: 26px;
-                                height: 26px;
-                                border-radius: 6px;
-                                border-width: custom-color-hex == hex ? 2px : 1px;
-                                border-color: custom-color-hex == hex ? text-primary : border-card;
-
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: hex == "991B1B" ? #991b1b :
-                                                hex == "C2410C" ? #c2410c :
-                                                hex == "4D7C0F" ? #4d7c0f :
-                                                hex == "065F46" ? #065f46 :
-                                                hex == "3730A3" ? #3730a3 :
-                                                hex == "581C87" ? #581c87 :
-                                                hex == "78350F" ? #78350f : #475569;
-                                }
-
-                                TouchArea {
-                                    clicked => {
-                                        custom-color-hex = hex;
-                                        custom-color-selected(hex);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: center;
-
-                        Text {
-                            text: "HEX: #";
-                            font-size: 13px;
-                            color: text-muted;
-                            vertical-alignment: center;
-                        }
-
-                        LineEdit {
-                            text <=> custom-color-hex;
-                            width: 90px;
-                            height: 28px;
-                        }
-
-                        FluentButton {
-                            text: "Задать";
-                            dark-mode: dark-mode;
-                            accent: accent-color;
-                            clicked => {
-                                generate-color-clicked(custom-color-hex);
-                            }
-                        }
-                    }
-                }
-
-                if !show-custom-color : ScrollView {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
-                        alignment: start;
-
-                        for row in icon-rows : HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-
-                            for icon in row.items : Rectangle {
-                                height: 44px;
-                                width: root.card-width;
-                                border-radius: 6px;
-                                background: selected-icon-index == icon.id ? (dark-mode ? #1e3248 : #dbeafe) :
-                                            (touch-icon.pressed ? (dark-mode ? #2c2c31 : #e4e4e7) : (touch-icon.has-hover ? (dark-mode ? #2a2a2f : #f4f4f5) : bg-card));
-                                border-width: 1px;
-                                border-color: selected-icon-index == icon.id ? accent-color :
-                                              (touch-icon.has-hover ? border-card : border-subtle);
-
-                                touch-icon := TouchArea {
-                                    clicked => {
-                                        if selected-icon-index == icon.id {
-                                            selected-icon-index = -1;
-                                        } else {
-                                            selected-icon-index = icon.id;
-                                        }
-                                        icon-selected(selected-icon-index);
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    padding-top: 5px;
-                                    padding-bottom: 5px;
-                                    spacing: 8px;
-                                    alignment: start;
-
-                                    Image {
-                                        source: icon.image;
-                                        width: 30px;
-                                        height: 30px;
-                                        vertical-alignment: center;
-                                    }
-
-                                    Text {
-                                        text: icon.title;
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        color: selected-icon-index == icon.id ? text-primary : text-secondary;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: left;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- 3. Блок: Мультивыбор тегов проекта ---
-        VerticalLayout {
-            spacing: 8px;
-            vertical-stretch: file-only-mode ? 1 : 0;
-
-            HorizontalLayout {
-                alignment: space-between;
-
-                Text {
-                    text: file-only-mode ? "Теги файла (можно выбрать несколько):" : "Теги проекта (можно выбрать несколько):";
-                    font-size: 13px;
-                    font-weight: 500;
-                    color: text-secondary;
-                    vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-
-                    FluentButton {
-                        text: "Новый тег";
-                        dark-mode: dark-mode;
-                        accent: accent-color;
-                        clicked => {
-                            new-tag-input = "";
-                            new-tag-color-input = "";
-                            show-new-tag-dialog = true;
-                        }
-                    }
-
-                    if has-selected-tags : FluentButton {
-                        text: "Удалить выбранные";
-                        destructive: true;
-                        dark-mode: dark-mode;
-                        clicked => {
-                            delete-selected-tags-clicked();
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                height: file-only-mode ? 240px : 92px;
-                vertical-stretch: file-only-mode ? 1 : 0;
-                background: bg-panel;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: border-subtle;
-                clip: true;
-
-                ScrollView {
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
-                        alignment: start;
-
-                        for crow in tag-rows : HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-
-                            for chip in crow.items : Rectangle {
-                                height: 28px;
-                                border-radius: 6px;
-                                background: chip.selected ? (dark-mode ? #1d2d42 : #e0f2fe) : transparent;
-                                border-width: 1px;
-                                border-color: chip.selected ? (chip.has-color ? chip.chip-color : accent-color) : border-card;
-
-                                animate border-color { duration: 120ms; }
-                                animate background { duration: 120ms; }
-
-                                TouchArea {
-                                    clicked => {
-                                        tag-toggled(chip.name);
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 10px;
-                                    spacing: 6px;
-                                    alignment: center;
-
-                                    if chip.has-color : Rectangle {
-                                        width: 3px;
-                                        height: 14px;
-                                        y: (parent.height - 14px) / 2;
-                                        border-radius: 2px;
-                                        background: chip.chip-color;
-                                    }
-
-                                    Text {
-                                        text: chip.selected ? "✓ " + chip.name : chip.name;
-                                        font-size: 12px;
-                                        font-weight: chip.selected ? 600 : 400;
-                                        color: chip.selected ? text-primary : text-secondary;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Rectangle {
-            height: 1px;
-            background: border-subtle;
-        }
-
-        // --- 4. Подвал: кнопки действий ---
-        HorizontalLayout {
-            alignment: space-between;
-
-            HorizontalLayout {
-                spacing: 8px;
-
-                if !file-only-mode : FluentButton {
-                    text: "Снять цвет";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { remove-color-clicked(); }
-                }
-
-                FluentButton {
-                    text: "Снять теги";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { remove-tag-clicked(); }
-                }
-
-                FluentButton {
-                    text: "Сбросить всё";
-                    destructive: true;
-                    dark-mode: dark-mode;
-                    clicked => { reset-all-clicked(); }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-
-                FluentButton {
-                    text: "Отмена";
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { cancel-clicked(); }
-                }
-
-                FluentButton {
-                    text: "Применить";
-                    primary: true;
-                    dark-mode: dark-mode;
-                    accent: accent-color;
-                    clicked => { apply-clicked(selected-icon-index); }
-                }
-            }
-        }
-    }
-
-    // --- 5. Модальный диалог создания нового тега ---
-    if show-new-tag-dialog : Rectangle {
-        background: #000000aa;
-        width: 100%;
-        height: 100%;
-
-        TouchArea {}
-
-        Rectangle {
-            width: 380px;
-            height: 204px;
-            background: bg-panel;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: border-card;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-
-            VerticalLayout {
-                padding: 18px;
-                spacing: 12px;
-
-                Text {
-                    text: "Новый тег проекта";
-                    font-size: 15px;
-                    font-weight: 600;
-                    color: text-primary;
-                }
-
-                tag-input := LineEdit {
-                    text <=> new-tag-input;
-                    placeholder-text: "Название (например: Релиз или В работе)";
-                    height: 34px;
-                    accepted => {
-                        if new-tag-input != "" {
-                            show-new-tag-dialog = false;
-                            add-tag-confirmed(new-tag-input, new-tag-color-input);
-                        }
-                    }
-                }
-
-                LineEdit {
-                    text <=> new-tag-color-input;
-                    placeholder-text: "Цвет папки по умолчанию: #3B82F6 (опционально)";
-                    height: 32px;
-                }
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-
-                    FluentButton {
-                        text: "Отмена";
-                        dark-mode: dark-mode;
-                        accent: accent-color;
-                        clicked => {
-                            show-new-tag-dialog = false;
-                        }
-                    }
-
-                    FluentButton {
-                        text: "Добавить";
-                        primary: true;
-                        dark-mode: dark-mode;
-                        accent: accent-color;
-                        clicked => {
-                            if new-tag-input != "" {
-                                show-new-tag-dialog = false;
-                                add-tag-confirmed(new-tag-input, new-tag-color-input);
-                            }
+                            clicked => { apply-clicked(selected-icon-index); }
                         }
                     }
                 }

@@ -1,0 +1,552 @@
+import { StudioTheme } from "tokens.slint";
+import { IconSearch } from "icons.slint";
+
+export component StudioCard inherits Rectangle {
+    in property <bool> elevated: false;
+    in property <length> corner-radius: StudioTheme.radius-card;
+
+    border-radius: corner-radius;
+    background: elevated ? StudioTheme.card-elevated : StudioTheme.card-bg;
+    border-width: 1px;
+    border-color: StudioTheme.border-subtle;
+    clip: true;
+
+    // Тонкий 1px световой блик по верхней кромке карточки
+    Rectangle {
+        x: 1px;
+        y: 0px;
+        width: max(0px, parent.width - 2px);
+        height: 1px;
+        background: StudioTheme.edge-specular;
+    }
+
+    @children
+}
+
+export component StudioButton inherits Rectangle {
+    in property <string> text: "Кнопка";
+    in property <bool> primary: false;
+    in property <bool> destructive: false;
+    in property <bool> selected: false;
+    in property <bool> ghost: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    border-radius: StudioTheme.radius-control;
+    height: compact ? 28px : 32px;
+    min-width: compact ? 52px : 68px;
+    border-width: ghost && !touch.has-hover ? 0px : 1px;
+    clip: true;
+
+    background: !enabled ? (StudioTheme.dark-mode ? #1a1a22 : #f1f2f6) :
+                primary ? (touch.pressed ? StudioTheme.accent.darker(0.22) : (touch.has-hover ? StudioTheme.accent.brighter(0.12) : StudioTheme.accent)) :
+                destructive ? (touch.pressed ? StudioTheme.danger-soft.darker(0.15) : (touch.has-hover ? StudioTheme.danger-soft : transparent)) :
+                selected ? StudioTheme.accent-soft :
+                ghost ? (touch.pressed ? StudioTheme.pressed-bg : (touch.has-hover ? StudioTheme.hover-bg : transparent)) :
+                (touch.pressed ? StudioTheme.pressed-bg : (touch.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated));
+
+    border-color: !enabled ? StudioTheme.border-subtle :
+                  primary ? StudioTheme.accent :
+                  destructive ? StudioTheme.danger-border :
+                  selected ? StudioTheme.accent-border :
+                  (touch.has-hover ? StudioTheme.border-strong : StudioTheme.border-subtle);
+
+    animate background { duration: 140ms; }
+    animate border-color { duration: 140ms; }
+
+    // Верхний блик для primary-кнопки
+    if primary && enabled : Rectangle {
+        x: 1px;
+        y: 0px;
+        width: max(0px, parent.width - 2px);
+        height: 1px;
+        background: #ffffff44;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 10px : 13px;
+        padding-right: compact ? 10px : 13px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-family: StudioTheme.font-ui;
+            font-size: compact ? 12px : 12.5px;
+            font-weight: root.primary || root.selected ? 600 : 500;
+            color: !root.enabled ? StudioTheme.text-muted :
+                   root.primary ? #ffffff :
+                   root.destructive ? StudioTheme.danger :
+                   root.selected ? StudioTheme.text-primary :
+                   (touch.has-hover ? StudioTheme.text-primary : StudioTheme.text-secondary);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component StudioInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <string> prefix-text: "";
+    in property <bool> show-search-icon: false;
+    in property <bool> monospace: false;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: ti.has-focus;
+    callback edited(string);
+    callback accepted(string);
+
+    height: 32px;
+    border-radius: StudioTheme.radius-control;
+    background: StudioTheme.input-bg;
+    border-width: 1px;
+    border-color: ti.has-focus ? StudioTheme.accent : (hover-area.has-hover ? StudioTheme.border-strong : StudioTheme.border-subtle);
+    clip: true;
+
+    animate border-color { duration: 140ms; }
+
+    hover-area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 7px;
+        alignment: stretch;
+
+        if show-search-icon : Rectangle {
+            width: 14px;
+            background: transparent;
+            IconSearch {
+                y: (parent.height - self.height) / 2;
+                icon-color: ti.has-focus ? StudioTheme.accent : StudioTheme.text-muted;
+            }
+        }
+
+        if prefix-text != "" : Text {
+            text: prefix-text;
+            font-family: monospace ? StudioTheme.font-mono : StudioTheme.font-ui;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: StudioTheme.text-muted;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            background: transparent;
+            clip: true;
+
+            if text == "" : Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: placeholder-text;
+                font-family: monospace ? StudioTheme.font-mono : StudioTheme.font-ui;
+                font-size: 12.5px;
+                color: StudioTheme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            ti := TextInput {
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                enabled: root.enabled;
+                single-line: true;
+                font-family: monospace ? StudioTheme.font-mono : StudioTheme.font-ui;
+                font-size: 12.5px;
+                color: StudioTheme.text-primary;
+                selection-background-color: StudioTheme.accent-soft;
+                selection-foreground-color: StudioTheme.text-primary;
+                vertical-alignment: center;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+    }
+}
+
+export component StudioSwitch inherits HorizontalLayout {
+    in property <string> text: "Опция";
+    in property <string> description: "";
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    spacing: 12px;
+    alignment: start;
+
+    Rectangle {
+        width: 38px;
+        height: 22px;
+        y: description != "" ? 2px : (parent.height - self.height) / 2;
+        border-radius: 11px;
+        background: root.checked ? StudioTheme.accent : (StudioTheme.dark-mode ? #2c2c38 : #d1d5df);
+        border-width: 1px;
+        border-color: root.checked ? StudioTheme.accent : StudioTheme.border-strong;
+
+        animate background { duration: 160ms; }
+        animate border-color { duration: 160ms; }
+
+        Rectangle {
+            x: root.checked ? 19px : 3px;
+            y: 3px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: #ffffff;
+
+            animate x { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        }
+
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.text;
+            font-family: StudioTheme.font-ui;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: StudioTheme.text-primary;
+            wrap: word-wrap;
+        }
+
+        if root.description != "" : Text {
+            text: root.description;
+            font-family: StudioTheme.font-ui;
+            font-size: 11.5px;
+            color: StudioTheme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component StudioSlider inherits VerticalLayout {
+    in property <string> label: "Параметр";
+    in-out property <int> value: 50;
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <string> unit: "%";
+    in property <int> step: 1;
+    in property <length> value-width: 56px;
+    callback value-edited(int);
+
+    spacing: 5px;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Text {
+            text: root.label;
+            font-family: StudioTheme.font-ui;
+            font-size: 12px;
+            font-weight: 500;
+            color: StudioTheme.text-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 4px;
+            alignment: end;
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: touch-dec.has-hover ? StudioTheme.hover-bg : transparent;
+                border-width: 1px;
+                border-color: StudioTheme.border-subtle;
+
+                touch-dec := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.value = max(root.minimum, root.value - root.step);
+                        root.value-edited(root.value);
+                    }
+                }
+
+                Text {
+                    text: "−";
+                    font-size: 13px;
+                    color: StudioTheme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: root.value-width;
+                height: 22px;
+                border-radius: 5px;
+                background: StudioTheme.input-bg;
+                border-width: 1px;
+                border-color: StudioTheme.border-subtle;
+
+                Text {
+                    text: root.value + root.unit;
+                    font-family: StudioTheme.font-mono;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: touch-inc.has-hover ? StudioTheme.hover-bg : transparent;
+                border-width: 1px;
+                border-color: StudioTheme.border-subtle;
+
+                touch-inc := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.value = min(root.maximum, root.value + root.step);
+                        root.value-edited(root.value);
+                    }
+                }
+
+                Text {
+                    text: "+";
+                    font-size: 13px;
+                    color: StudioTheme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    track := Rectangle {
+        height: 20px;
+        background: transparent;
+
+        rail := Rectangle {
+            y: (parent.height - 5px) / 2;
+            width: parent.width;
+            height: 5px;
+            border-radius: 2.5px;
+            background: StudioTheme.dark-mode ? #242430 : #e2e5ed;
+        }
+
+        fill := Rectangle {
+            x: 0px;
+            y: (parent.height - 5px) / 2;
+            width: parent.width * ((clamp(root.value, root.minimum, root.maximum) - root.minimum) / max(1, root.maximum - root.minimum));
+            height: 5px;
+            border-radius: 2.5px;
+            background: StudioTheme.accent;
+        }
+
+        knob := Rectangle {
+            x: clamp(fill.width - 7px, 0px, max(0px, parent.width - 14px));
+            y: (parent.height - 14px) / 2;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: #ffffff;
+            border-width: 2px;
+            border-color: StudioTheme.accent;
+        }
+
+        drag-area := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down || self.pressed) {
+                    let ratio = clamp(self.mouse-x / max(1px, parent.width), 0, 1);
+                    let raw = root.minimum + Math.round(ratio * (root.maximum - root.minimum));
+                    if (raw != root.value) {
+                        root.value = clamp(raw, root.minimum, root.maximum);
+                        root.value-edited(root.value);
+                    }
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    let ratio = clamp(self.mouse-x / max(1px, parent.width), 0, 1);
+                    let raw = root.minimum + Math.round(ratio * (root.maximum - root.minimum));
+                    if (raw != root.value) {
+                        root.value = clamp(raw, root.minimum, root.maximum);
+                        root.value-edited(root.value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AiryBadge inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> accent-tint: false;
+    in property <color> custom-color: StudioTheme.border-strong;
+    in property <bool> use-custom-color: false;
+
+    height: 22px;
+    border-radius: 5px;
+    background: transparent;
+    border-width: 1px;
+    border-color: use-custom-color ? custom-color : (accent-tint ? StudioTheme.accent-border : StudioTheme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-family: StudioTheme.font-ui;
+            font-size: 11px;
+            font-weight: 500;
+            color: use-custom-color ? StudioTheme.text-primary : (accent-tint ? StudioTheme.accent : StudioTheme.text-muted);
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component ColorSwatchGrid inherits VerticalLayout {
+    in-out property <string> selected-hex: "8B5CF6";
+    callback color-picked(string);
+
+    spacing: 7px;
+    alignment: center;
+
+    HorizontalLayout {
+        spacing: 7px;
+        alignment: center;
+        for hex in ["EF4444", "F97316", "F59E0B", "10B981", "06B6D4", "0EA5E9", "3B82F6", "8B5CF6"] : Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            background: transparent;
+            border-width: selected-hex == hex ? 2px : 1px;
+            border-color: selected-hex == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: hex == "EF4444" ? #ef4444 :
+                            hex == "F97316" ? #f97316 :
+                            hex == "F59E0B" ? #f59e0b :
+                            hex == "10B981" ? #10b981 :
+                            hex == "06B6D4" ? #06b6d4 :
+                            hex == "0EA5E9" ? #0ea5e9 :
+                            hex == "3B82F6" ? #3b82f6 : #8b5cf6;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    selected-hex = hex;
+                    color-picked(hex);
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 7px;
+        alignment: center;
+        for hex in ["FB7185", "FDBA74", "A3E635", "6EE7B7", "67E8F9", "C4B5FD", "F472B6", "E879F9"] : Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            background: transparent;
+            border-width: selected-hex == hex ? 2px : 1px;
+            border-color: selected-hex == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: hex == "FB7185" ? #fb7185 :
+                            hex == "FDBA74" ? #fdba74 :
+                            hex == "A3E635" ? #a3e635 :
+                            hex == "6EE7B7" ? #6ee7b7 :
+                            hex == "67E8F9" ? #67e8f9 :
+                            hex == "C4B5FD" ? #c4b5fd :
+                            hex == "F472B6" ? #f472b6 : #e879f9;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    selected-hex = hex;
+                    color-picked(hex);
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 7px;
+        alignment: center;
+        for hex in ["991B1B", "C2410C", "4D7C0F", "065F46", "3730A3", "581C87", "78350F", "475569"] : Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            background: transparent;
+            border-width: selected-hex == hex ? 2px : 1px;
+            border-color: selected-hex == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: hex == "991B1B" ? #991b1b :
+                            hex == "C2410C" ? #c2410c :
+                            hex == "4D7C0F" ? #4d7c0f :
+                            hex == "065F46" ? #065f46 :
+                            hex == "3730A3" ? #3730a3 :
+                            hex == "581C87" ? #581c87 :
+                            hex == "78350F" ? #78350f : #475569;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    selected-hex = hex;
+                    color-picked(hex);
+                }
+            }
+        }
+    }
+}

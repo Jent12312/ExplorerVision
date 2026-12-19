@@ -67,6 +67,18 @@ pub struct ExplorerFxConfig {
     pub folder_sizes_in_system_column: bool,
     pub mix_folders_when_sorting: bool,
     pub theme_mode: String, // "auto" | "dark" | "light"
+    #[serde(default = "default_accent_preset")]
+    pub accent_preset: String, // "violet" | "system" | "cyan" | "emerald" | "graphite"
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_accent_preset() -> String {
+    "violet".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ExplorerFxConfig {
@@ -88,6 +100,8 @@ impl Default for ExplorerFxConfig {
             folder_sizes_in_system_column: true,
             mix_folders_when_sorting: false,
             theme_mode: "auto".to_string(),
+            accent_preset: default_accent_preset(),
+            auto_check_updates: true,
         }
     }
 }
@@ -103,6 +117,11 @@ impl ExplorerFxConfig {
         if path.is_file() {
             if let Ok(text) = fs::read_to_string(&path) {
                 if let Ok(mut cfg) = serde_json::from_str::<ExplorerFxConfig>(&text) {
+                    cfg.opacity_enabled = false;
+                    cfg.border_mode = BorderMode::Default;
+                    cfg.always_on_top = false;
+                    cfg.hide_focus_rect = false;
+                    cfg.zebra_stripes = false;
                     cfg.active_opacity = cfg.active_opacity.clamp(30, 100);
                     cfg.inactive_opacity = cfg.inactive_opacity.clamp(30, 100);
                     return cfg;
@@ -294,6 +313,11 @@ pub fn get_config() -> ExplorerFxConfig {
 }
 
 pub fn update_config(mut new_cfg: ExplorerFxConfig) {
+    new_cfg.opacity_enabled = false;
+    new_cfg.border_mode = BorderMode::Default;
+    new_cfg.always_on_top = false;
+    new_cfg.hide_focus_rect = false;
+    new_cfg.zebra_stripes = false;
     new_cfg.active_opacity = new_cfg.active_opacity.clamp(30, 100);
     new_cfg.inactive_opacity = new_cfg.inactive_opacity.clamp(30, 100);
     let _ = new_cfg.save();
@@ -304,7 +328,7 @@ pub fn update_config(mut new_cfg: ExplorerFxConfig) {
         rt.config = new_cfg;
     }
 
-    apply_to_all_explorer_windows();
+    restore_all_windows();
 }
 
 pub fn cycle_border_mode() -> ExplorerFxConfig {
@@ -366,44 +390,7 @@ pub fn is_explorer_frame_hwnd(hwnd: HWND) -> bool {
 }
 
 pub fn start_explorer_fx_controller() {
-    apply_to_all_explorer_windows();
-
-    unsafe {
-        let h1 = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        let h2 = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        let h3 = SetWinEventHook(
-            EVENT_OBJECT_DESTROY,
-            EVENT_OBJECT_DESTROY,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-
-        let mut rt = runtime().lock().unwrap();
-        for h in [h1, h2, h3] {
-            if !h.0.is_null() {
-                rt.hooks.push(h.0 as isize);
-            }
-        }
-    }
+    restore_all_windows();
 }
 
 pub fn stop_explorer_fx_controller() {

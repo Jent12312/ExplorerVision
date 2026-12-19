@@ -12,7 +12,7 @@
   <Identity
     Name="Atabek.ExplorerTags"
     Publisher="CN=Atabek"
-    Version="2.2.0.0" />
+    Version="2.3.0.0" />
 
   <Properties>
     <DisplayName>ExplorerVision</DisplayName>

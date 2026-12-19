@@ -11,24 +11,29 @@ mod quick_look;
 mod tray;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
-use explorer_fx::{BorderMode, ExplorerFxConfig};
+use explorer_fx::ExplorerFxConfig;
 use explorer_glass_core::{ExplorerBackdropMode, GlassConfig};
 use explorer_glass_dwm::{
     detect_os_build, load_cached_probe, read_dwmapi_fingerprint, run_in_process_probe,
     run_or_load_cached_probe,
 };
 use explorer_tags_core::{
-    detect_system_theme, format_size_human, get_or_create_tinted_icon, is_everything_ipc_available,
-    load_glass_config, publish_glass_state, read_item_tags, reset_item,
-    resolve_folder_by_file_id, save_glass_config, start_broker_server, BrokerRequest,
-    BrokerResponse, FolderRegistry, FolderSizeOptions, GlassLivePayload, IoLoadProfile, TagsStore,
+    apply_studio_window_chrome, check_for_updates, detect_theme_with_accent,
+    download_update_installer, end_window_drag_resize_session, find_own_window_by_title,
+    format_size_human, is_drag_resize_session_active, is_everything_ipc_available,
+    load_glass_config, minimize_window, publish_glass_state, read_item_tags,
+    reconcile_registry_with_disk, reset_item, save_glass_config, start_broker_server,
+    start_window_drag_session, start_window_resize_session, toggle_maximize_window,
+    update_window_drag_session, update_window_resize_session, AccentPreset, BrokerRequest,
+    BrokerResponse, FolderRegistry, FolderSizeOptions, GlassLivePayload, IoLoadProfile,
+    ReleaseInfo, ResizeEdge, TagsStore, UpdateCheckOutcome, APP_VERSION, GITHUB_RELEASES_URL,
 };
 use folder_size_service::FolderSizeService;
 use quick_look::keyboard_hook::{
     get_last_explorer_hwnd, is_our_quicklook_window, is_quicklook_enabled, is_quicklook_open,
-    set_last_explorer_hwnd, set_on_close, set_on_fx_hotkey, set_on_glass_kill_hotkey,
-    set_on_trigger, set_quicklook_enabled, set_quicklook_hwnd_for_kbd, set_quicklook_open,
-    start_keyboard_hook, stop_keyboard_hook, trigger_quicklook_close_from_window,
+    set_last_explorer_hwnd, set_on_close, set_on_glass_kill_hotkey, set_on_trigger,
+    set_quicklook_enabled, set_quicklook_hwnd_for_kbd, set_quicklook_open, start_keyboard_hook,
+    stop_keyboard_hook, trigger_quicklook_close_from_window,
 };
 use quick_look::mouse_hook::{
     dispatch_mouse_wheel, set_on_mouse_close, set_on_mouse_wheel, set_quicklook_hwnd_for_mouse,
@@ -41,19 +46,16 @@ use quick_look::worker::{current_preview_gen, next_preview_gen, PreviewWorker};
 use quick_look::{FilePreviewData, PaginationKind, RawImageData, ViewMode};
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tray::{set_tray_action_callback, wake_existing_tray, TrayIcon};
+use tray::{set_tray_action_callback, show_tray_balloon, wake_existing_tray, TrayIcon};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -349,11 +351,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    apply_theme_to_windows(&settings_win, &quicklook_win, &initial_fx.theme_mode);
+    apply_theme_to_windows(
+        &settings_win,
+        &quicklook_win,
+        &initial_fx.theme_mode,
+        &initial_fx.accent_preset,
+    );
     refresh_folders_in_settings(&settings_win, &registry_rc.lock().unwrap(), "", "", 0);
-    refresh_tags_in_settings(&settings_win, &tags_store_rc.lock().unwrap());
+    refresh_tags_in_settings(
+        &settings_win,
+        &tags_store_rc.lock().unwrap(),
+        &registry_rc.lock().unwrap(),
+    );
     settings_win.set_autostart_enabled(is_autostart_enabled());
     settings_win.set_quicklook_enabled(is_quicklook_enabled());
+    settings_win.set_app_version_text(format!("v{APP_VERSION}").into());
     sync_fx_to_settings_ui(&settings_win, &initial_fx);
     sync_glass_to_settings_ui(&settings_win, &current_glass_payload());
 
@@ -536,7 +548,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let fx = explorer_fx::get_config();
-            apply_theme_to_quicklook(&ql, &fx.theme_mode);
+            apply_theme_to_quicklook(&ql, &fx.theme_mode, &fx.accent_preset);
 
             if preview.view_mode != ViewMode::Code {
                 *last_mode_inner.lock().unwrap() = preview.view_mode;
@@ -636,7 +648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 set_quicklook_hwnd_for_mouse(hwnd);
                 set_quicklook_hwnd_for_kbd(hwnd);
 
-                let is_dark = detect_system_theme(&fx.theme_mode).is_dark;
+                let is_dark = detect_theme_with_accent(&fx.theme_mode, &fx.accent_preset).is_dark;
                 apply_window_styling_and_position(hwnd, target_w, target_h, work_rect, is_dark);
 
                 // Страховка на самом первом показе: возвращаем фокус Проводнику, если winit перехватил его
@@ -815,36 +827,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     {
-        let set_weak_hotkey = settings_win.as_weak();
-        set_on_fx_hotkey(move || {
-            let fx = explorer_fx::get_config();
-            let updated_glass = if let Ok(mut guard) = glass_state_lock().lock() {
-                if glass_ui::reconcile_fx_toggle(&fx, &mut guard.config) {
-                    if guard.config.mode == ExplorerBackdropMode::Layered {
-                        guard.kill_switch = false;
-                    }
-                    let _ = save_glass_config(&guard.config);
-                    let _ = publish_glass_state(&guard);
-                    Some(guard.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let weak_inner = set_weak_hotkey.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak_inner.upgrade() {
-                    sync_fx_to_settings_ui(&ui, &fx);
-                    if let Some(payload) = updated_glass {
-                        sync_glass_to_settings_ui(&ui, &payload);
-                    }
-                }
-            });
-        });
-    }
-
-    {
         let set_weak_kill = settings_win.as_weak();
         set_on_glass_kill_hotkey(move || {
             let payload = trigger_glass_kill_switch();
@@ -919,7 +901,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         log_app("Mouse hook started successfully");
     }
 
-    // 6. Обработчики окна настроек
+    // 6. Обработчики окна настроек и оконной хромировки
+    let drag_pump_timer = std::rc::Rc::new(slint::Timer::default());
+    let start_settings_pump = {
+        let timer = drag_pump_timer.clone();
+        move || {
+            let timer_inner = timer.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(8),
+                move || {
+                    if !is_drag_resize_session_active() {
+                        timer_inner.stop();
+                        return;
+                    }
+                    update_window_drag_session();
+                },
+            );
+        }
+    };
+
+    {
+        let start_pump = start_settings_pump.clone();
+        settings_win.on_window_drag_started(move || {
+            if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+                start_window_drag_session(hwnd);
+                start_pump();
+            }
+        });
+    }
+
+    settings_win.on_window_drag_moved(|| {
+        update_window_drag_session();
+    });
+
+    {
+        let timer_end = drag_pump_timer.clone();
+        settings_win.on_window_drag_ended(move || {
+            timer_end.stop();
+            end_window_drag_resize_session();
+        });
+    }
+
+    {
+        let start_pump = start_settings_pump.clone();
+        settings_win.on_window_resize_started(move |edge_code| {
+            if let Some(edge) = ResizeEdge::from_index(edge_code) {
+                if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+                    start_window_resize_session(hwnd, edge, 780, 520);
+                    start_pump();
+                }
+            }
+        });
+    }
+
+    settings_win.on_window_resize_moved(|| {
+        update_window_resize_session();
+    });
+
+    {
+        let timer_end = drag_pump_timer.clone();
+        settings_win.on_window_resize_ended(move || {
+            timer_end.stop();
+            end_window_drag_resize_session();
+        });
+    }
+
+    settings_win.on_window_minimize(|| {
+        if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+            minimize_window(hwnd);
+        }
+    });
+
+    {
+        let set_weak_max = settings_win.as_weak();
+        settings_win.on_window_toggle_maximize(move || {
+            if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+                let is_max = toggle_maximize_window(hwnd);
+                if let Some(ui) = set_weak_max.upgrade() {
+                    ui.set_window_maximized(is_max);
+                }
+            }
+        });
+    }
+
+    {
+        let set_weak_close = settings_win.as_weak();
+        settings_win.on_window_close(move || {
+            if let Some(ui) = set_weak_close.upgrade() {
+                ui.hide().ok();
+            }
+        });
+    }
+
     {
         let reg_clone = Arc::clone(&registry_rc);
         let set_weak = settings_win.as_weak();
@@ -969,10 +1043,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let reg_clone = Arc::clone(&registry_rc);
+        let tags_clone = Arc::clone(&tags_store_rc);
         let size_svc_refresh = Arc::clone(&size_service);
         let set_weak = settings_win.as_weak();
         settings_win.on_refresh_folders_clicked(move || {
             let reg_arc = Arc::clone(&reg_clone);
+            let tags_arc = Arc::clone(&tags_clone);
             let svc = Arc::clone(&size_svc_refresh);
             let weak = set_weak.clone();
             std::thread::spawn(move || {
@@ -1007,10 +1083,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
                         let reg = reg_arc.lock().unwrap();
+                        let store = tags_arc.lock().unwrap();
                         let q = ui.get_folder_search_query().to_string();
                         let tf = ui.get_folder_tag_filter().to_string();
                         let itf = ui.get_item_type_filter();
                         refresh_folders_in_settings(&ui, &reg, &q, &tf, itf);
+                        refresh_tags_in_settings(&ui, &store, &reg);
                         sync_fx_to_settings_ui(&ui, &explorer_fx::get_config());
                     }
                 });
@@ -1020,13 +1098,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let tags_clone = Arc::clone(&tags_store_rc);
+        let reg_for_add = Arc::clone(&registry_rc);
         let set_weak_tags = settings_win.as_weak();
         settings_win.on_add_tag_clicked(move |new_tag, color_hex| {
             let mut store = tags_clone.lock().unwrap();
             let normalized_color = normalize_color_hex(color_hex.as_str());
             if store.add_tag_with_color(new_tag.as_str(), normalized_color) {
                 if let Some(ui) = set_weak_tags.upgrade() {
-                    refresh_tags_in_settings(&ui, &store);
+                    let reg = reg_for_add.lock().unwrap();
+                    refresh_tags_in_settings(&ui, &store, &reg);
+                }
+            }
+        });
+    }
+
+    {
+        let tags_clone_upd = Arc::clone(&tags_store_rc);
+        let reg_for_upd = Arc::clone(&registry_rc);
+        let set_weak_upd = settings_win.as_weak();
+        settings_win.on_update_tag_color_clicked(move |tag_name, color_hex| {
+            let mut store = tags_clone_upd.lock().unwrap();
+            let normalized_color = normalize_color_hex(color_hex.as_str());
+            if store.set_tag_color(tag_name.as_str(), normalized_color) {
+                if let Some(ui) = set_weak_upd.upgrade() {
+                    let reg = reg_for_upd.lock().unwrap();
+                    refresh_tags_in_settings(&ui, &store, &reg);
                 }
             }
         });
@@ -1034,12 +1130,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let tags_clone2 = Arc::clone(&tags_store_rc);
+        let reg_for_del = Arc::clone(&registry_rc);
         let set_weak_tags2 = settings_win.as_weak();
         settings_win.on_delete_tag_clicked(move |tag_to_remove| {
             let mut store = tags_clone2.lock().unwrap();
             if store.remove_tag(tag_to_remove.as_str()) {
                 if let Some(ui) = set_weak_tags2.upgrade() {
-                    refresh_tags_in_settings(&ui, &store);
+                    let reg = reg_for_del.lock().unwrap();
+                    refresh_tags_in_settings(&ui, &store, &reg);
                 }
             }
         });
@@ -1071,22 +1169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    {
-        let set_weak_test = settings_win.as_weak();
-        settings_win.on_generate_test_color(move |hex| {
-            if let Some(rgb) = parse_hex_color(hex.as_str()) {
-                if let Ok(icon_path) = get_or_create_tinted_icon(rgb) {
-                    if let Some(img) = load_ico_as_slint_image(&icon_path) {
-                        if let Some(ui) = set_weak_test.upgrade() {
-                            ui.set_test_icon_preview(img);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // Тема приложения
+    // Тема и акцент приложения
     {
         let set_weak_theme = settings_win.as_weak();
         let ql_weak_theme = quicklook_win.as_weak();
@@ -1098,28 +1181,189 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut cfg = explorer_fx::get_config();
             cfg.theme_mode = mode_str.to_string();
+            let accent_str = cfg.accent_preset.clone();
             explorer_fx::update_config(cfg);
 
             if let (Some(sw), Some(qw)) = (set_weak_theme.upgrade(), ql_weak_theme.upgrade()) {
-                apply_theme_to_windows(&sw, &qw, mode_str);
+                apply_theme_to_windows(&sw, &qw, mode_str, &accent_str);
+            }
+            if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+                let is_dark = detect_theme_with_accent(mode_str, &accent_str).is_dark;
+                apply_studio_window_chrome(hwnd, is_dark, true);
             }
         });
     }
 
-    // Управление Видом Проводника и размерами папок
+    {
+        let set_weak_accent = settings_win.as_weak();
+        let ql_weak_accent = quicklook_win.as_weak();
+        settings_win.on_accent_preset_changed(move |preset_idx| {
+            let preset_str = AccentPreset::from_index(preset_idx).as_str_key().to_string();
+            let mut cfg = explorer_fx::get_config();
+            cfg.accent_preset = preset_str.clone();
+            let mode_str = cfg.theme_mode.clone();
+            explorer_fx::update_config(cfg);
+
+            if let Some(sw) = set_weak_accent.upgrade() {
+                if let Some(qw) = ql_weak_accent.upgrade() {
+                    apply_theme_to_windows(&sw, &qw, &mode_str, &preset_str);
+                }
+            }
+        });
+    }
+
+    // Автообновление через GitHub Releases (WinHTTP)
+    let latest_release_rc: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
+    let update_in_flight = Arc::new(AtomicBool::new(false));
+    let last_notified_version: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    {
+        settings_win.on_auto_check_updates_toggled(|enabled| {
+            let mut cfg = explorer_fx::get_config();
+            cfg.auto_check_updates = enabled;
+            explorer_fx::update_config(cfg);
+        });
+    }
+
+    {
+        let set_weak_chk = settings_win.as_weak();
+        let rel_arc = Arc::clone(&latest_release_rc);
+        let flight_arc = Arc::clone(&update_in_flight);
+        let notif_arc = Arc::clone(&last_notified_version);
+        settings_win.on_check_updates_clicked(move || {
+            spawn_update_check(
+                set_weak_chk.clone(),
+                Arc::clone(&rel_arc),
+                Arc::clone(&flight_arc),
+                Arc::clone(&notif_arc),
+                false,
+                true,
+            );
+        });
+    }
+
+    {
+        let rel_arc = Arc::clone(&latest_release_rc);
+        settings_win.on_open_releases_page_clicked(move || {
+            let url = rel_arc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.html_url.clone()))
+                .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+            open_shell_target(&url);
+        });
+    }
+
+    {
+        let set_weak_dl = settings_win.as_weak();
+        let rel_arc = Arc::clone(&latest_release_rc);
+        let flight_arc = Arc::clone(&update_in_flight);
+        settings_win.on_download_update_clicked(move || {
+            let info_opt = rel_arc.lock().ok().and_then(|g| g.clone());
+            let Some(info) = info_opt else {
+                open_shell_target(GITHUB_RELEASES_URL);
+                return;
+            };
+            if info.download_url.is_none() {
+                open_shell_target(&info.html_url);
+                return;
+            }
+            if flight_arc.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if let Some(ui) = set_weak_dl.upgrade() {
+                ui.set_update_downloading(true);
+                ui.set_update_download_pct(0);
+                ui.set_update_status_text(format!("Подготовка загрузки v{}...", info.version).into());
+            }
+            let weak_bg = set_weak_dl.clone();
+            let flight_bg = Arc::clone(&flight_arc);
+            std::thread::spawn(move || {
+                let ver = info.version.clone();
+                let res = download_update_installer(&info, |downloaded, total| {
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as i32)
+                        .unwrap_or(0);
+                    let status = if let Some(t) = total.filter(|&t| t > 0) {
+                        format!(
+                            "Скачивание v{ver}: {pct}% ({} / {})",
+                            format_size_human(downloaded),
+                            format_size_human(t)
+                        )
+                    } else {
+                        format!("Скачивание v{ver}: {}", format_size_human(downloaded))
+                    };
+                    let weak_ui = weak_bg.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak_ui.upgrade() {
+                            ui.set_update_download_pct(pct);
+                            ui.set_update_status_text(status.into());
+                        }
+                    });
+                });
+                flight_bg.store(false, Ordering::Release);
+                match res {
+                    Ok(installer_path) => {
+                        let path_str = installer_path.to_string_lossy().to_string();
+                        open_shell_target(&path_str);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_bg.upgrade() {
+                                ui.set_update_downloading(false);
+                                ui.set_update_download_pct(100);
+                                ui.set_update_status_text(
+                                    format!("Установщик v{ver} запущен").into(),
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log_app(&format!("Update download error: {err}"));
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_bg.upgrade() {
+                                ui.set_update_downloading(false);
+                                ui.set_update_status_text(
+                                    format!("Ошибка загрузки обновления: {err}").into(),
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // Фоновый планировщик автообновлений (через 5 сек после старта и далее каждые 6 часов)
+    {
+        let set_weak_auto = settings_win.as_weak();
+        let rel_auto = Arc::clone(&latest_release_rc);
+        let flight_auto = Arc::clone(&update_in_flight);
+        let notif_auto = Arc::clone(&last_notified_version);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            loop {
+                if explorer_fx::get_config().auto_check_updates {
+                    spawn_update_check(
+                        set_weak_auto.clone(),
+                        Arc::clone(&rel_auto),
+                        Arc::clone(&flight_auto),
+                        Arc::clone(&notif_auto),
+                        true,
+                        false,
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+            }
+        });
+    }
+
+    // Управление размерами папок
     {
         let set_weak_fx = settings_win.as_weak();
         let size_svc_fx = Arc::clone(&size_service);
         settings_win.on_fx_config_changed(move || {
             if let Some(ui) = set_weak_fx.upgrade() {
                 let mut cfg = explorer_fx::get_config();
-                cfg.opacity_enabled = ui.get_fx_enabled();
-                cfg.active_opacity = ui.get_fx_active_opacity().clamp(30, 100) as u8;
-                cfg.inactive_opacity = ui.get_fx_inactive_opacity().clamp(30, 100) as u8;
-                cfg.border_mode = BorderMode::from_index(ui.get_fx_border_mode());
-                cfg.always_on_top = ui.get_fx_always_on_top();
-                cfg.hide_focus_rect = ui.get_fx_hide_focus_border();
-                cfg.zebra_stripes = ui.get_fx_zebra_stripes();
                 cfg.folder_size_enabled = ui.get_fx_folder_size_enabled();
                 cfg.io_load = IoLoadProfile::from_index(ui.get_fx_io_load());
                 cfg.skip_network_drives = !ui.get_fx_include_network();
@@ -1133,43 +1377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     io_load: cfg.io_load,
                 });
 
-                let updated_glass = if let Ok(mut guard) = glass_state_lock().lock() {
-                    if glass_ui::reconcile_fx_toggle(&cfg, &mut guard.config) {
-                        if guard.config.mode == ExplorerBackdropMode::Layered {
-                            guard.kill_switch = false;
-                        }
-                        let _ = save_glass_config(&guard.config);
-                        let _ = publish_glass_state(&guard);
-                        Some(guard.clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
                 explorer_fx::update_config(cfg);
-
-                if let Some(payload) = updated_glass {
-                    sync_glass_to_settings_ui(&ui, &payload);
-                }
-            }
-        });
-    }
-
-    {
-        let set_weak_reset = settings_win.as_weak();
-        settings_win.on_reset_fx_defaults_clicked(move || {
-            let mut cfg = explorer_fx::get_config();
-            cfg.opacity_enabled = false;
-            cfg.border_mode = BorderMode::Default;
-            cfg.always_on_top = false;
-            cfg.hide_focus_rect = false;
-            cfg.zebra_stripes = false;
-            explorer_fx::update_config(cfg.clone());
-            explorer_fx::restore_all_windows();
-            if let Some(ui) = set_weak_reset.upgrade() {
-                sync_fx_to_settings_ui(&ui, &cfg);
             }
         });
     }
@@ -1205,7 +1413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tb_timer = std::rc::Rc::clone(&glass_tb_preview_timer);
         settings_win.on_tab_changed(move |tab| {
             if let Some(ui) = set_weak_tab.upgrade() {
-                if tab == 3 {
+                if tab == 2 {
                     sync_glass_to_settings_ui(&ui, &current_glass_payload());
                 } else {
                     clear_taskbar_preview(&ui, &tb_timer);
@@ -1463,19 +1671,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ql_weak_tray = quicklook_win.as_weak();
     let reg_for_show = Arc::clone(&registry_rc);
     let tags_for_show = Arc::clone(&tags_store_rc);
+    let rel_for_tray = Arc::clone(&latest_release_rc);
+    let flight_for_tray = Arc::clone(&update_in_flight);
+    let notif_for_tray = Arc::clone(&last_notified_version);
 
     set_tray_action_callback(move |cmd| {
         match cmd {
-            1001 => {
+            1001 | 1004 | 1005 => {
+                let target_tab = if cmd == 1004 || cmd == 1005 {
+                    Some(4)
+                } else {
+                    None
+                };
+                let run_manual_check = cmd == 1004;
                 let set_weak_inner = set_weak_tray.clone();
                 let ql_weak_inner = ql_weak_tray.clone();
                 let reg_inner = Arc::clone(&reg_for_show);
                 let tags_inner = Arc::clone(&tags_for_show);
+                let rel_inner = Arc::clone(&rel_for_tray);
+                let flight_inner = Arc::clone(&flight_for_tray);
+                let notif_inner = Arc::clone(&notif_for_tray);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = set_weak_inner.upgrade() {
                         let fx = explorer_fx::get_config();
                         if let Some(ql) = ql_weak_inner.upgrade() {
-                            apply_theme_to_windows(&ui, &ql, &fx.theme_mode);
+                            apply_theme_to_windows(&ui, &ql, &fx.theme_mode, &fx.accent_preset);
                         }
 
                         let mut reg = reg_inner.lock().unwrap();
@@ -1489,18 +1709,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let tf = ui.get_folder_tag_filter().to_string();
                         let itf = ui.get_item_type_filter();
                         refresh_folders_in_settings(&ui, &reg, &q, &tf, itf);
-                        refresh_tags_in_settings(&ui, &store);
+                        refresh_tags_in_settings(&ui, &store, &reg);
                         ui.set_autostart_enabled(is_autostart_enabled());
                         sync_fx_to_settings_ui(&ui, &fx);
                         sync_glass_to_settings_ui(&ui, &current_glass_payload());
+                        if let Some(tab_idx) = target_tab {
+                            ui.set_active_tab(tab_idx);
+                        }
                         ui.show().ok();
 
-                        if let Ok(hwnd) = unsafe { FindWindowW(None, w!("Параметры ExplorerVision")) } {
-                            if !hwnd.0.is_null() {
-                                let is_dark = detect_system_theme(&fx.theme_mode).is_dark;
-                                apply_dwm_dark_flag(hwnd, is_dark);
-                                ensure_settings_window_visible_and_repainted(&ui, hwnd);
-                            }
+                        if let Some(hwnd) = find_own_window_by_title("Параметры ExplorerVision") {
+                            let is_dark = detect_theme_with_accent(&fx.theme_mode, &fx.accent_preset).is_dark;
+                            apply_studio_window_chrome(hwnd, is_dark, true);
+                            ensure_settings_window_visible_and_repainted(&ui, hwnd, is_dark);
+                        }
+
+                        if run_manual_check {
+                            spawn_update_check(
+                                ui.as_weak(),
+                                rel_inner,
+                                flight_inner,
+                                notif_inner,
+                                false,
+                                true,
+                            );
                         }
                     }
                 });
@@ -1532,24 +1764,132 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     res.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
-fn reconcile_registry_paths(registry: &mut FolderRegistry) -> bool {
-    let mut changed = false;
-    for rec in registry.all_mut() {
-        if !rec.path.exists() {
-            if let (Some(vol), Some(fid)) = (rec.volume_serial, rec.file_id.as_deref()) {
-                if let Some(resolved) = resolve_folder_by_file_id(vol, fid) {
-                    if resolved != rec.path {
-                        rec.path = resolved;
-                        changed = true;
+fn open_shell_target(target: &str) {
+    let op = HSTRING::from("open");
+    let file = HSTRING::from(target);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            &op,
+            &file,
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn spawn_update_check(
+    settings_weak: slint::Weak<SettingsWindow>,
+    latest_release: Arc<Mutex<Option<ReleaseInfo>>>,
+    in_flight: Arc<AtomicBool>,
+    last_notified_version: Arc<Mutex<Option<String>>>,
+    notify_balloon: bool,
+    show_up_to_date_status: bool,
+) {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    if show_up_to_date_status {
+        let weak_init = settings_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak_init.upgrade() {
+                ui.set_update_checking(true);
+                ui.set_update_status_text("Проверка обновлений на GitHub...".into());
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        let result = check_for_updates(APP_VERSION);
+        in_flight.store(false, Ordering::Release);
+
+        match result {
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                let ver = info.version.clone();
+                let notes = info.notes.clone();
+                let size_str = info
+                    .asset_size
+                    .map(|b| format!(" ({})", format_size_human(b)))
+                    .unwrap_or_default();
+                let status = format!("Доступна новая версия v{ver}{size_str}");
+
+                if let Ok(mut guard) = latest_release.lock() {
+                    *guard = Some(info);
+                }
+
+                let should_notify = if notify_balloon {
+                    let mut notified = last_notified_version.lock().ok();
+                    if let Some(ref mut prev) = notified {
+                        if prev.as_deref() == Some(ver.as_str()) {
+                            false
+                        } else {
+                            **prev = Some(ver.clone());
+                            true
+                        }
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+
+                if should_notify {
+                    show_tray_balloon(
+                        "Доступно обновление ExplorerVision",
+                        &format!("Вышла версия v{ver}. Нажмите, чтобы скачать и установить."),
+                    );
+                }
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = settings_weak.upgrade() {
+                        ui.set_update_checking(false);
+                        ui.set_update_available(true);
+                        ui.set_update_latest_version(ver.into());
+                        ui.set_update_status_text(status.into());
+                        ui.set_update_notes_text(notes.into());
+                        ui.set_update_banner_dismissed(false);
+                    }
+                });
+            }
+            Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                if let Ok(mut guard) = latest_release.lock() {
+                    *guard = None;
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = settings_weak.upgrade() {
+                        ui.set_update_checking(false);
+                        ui.set_update_available(false);
+                        ui.set_update_latest_version("".into());
+                        ui.set_update_notes_text("".into());
+                        if show_up_to_date_status {
+                            ui.set_update_status_text(
+                                format!("Установлена актуальная версия v{current}").into(),
+                            );
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                log_app(&format!("Update check failed: {err}"));
+                if show_up_to_date_status {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = settings_weak.upgrade() {
+                            ui.set_update_checking(false);
+                            ui.set_update_status_text(
+                                format!("Не удалось проверить обновления: {err}").into(),
+                            );
+                        }
+                    });
                 }
             }
         }
-    }
-    if changed {
-        let _ = registry.save();
-    }
-    changed
+    });
+}
+
+fn reconcile_registry_paths(registry: &mut FolderRegistry) -> bool {
+    reconcile_registry_with_disk(registry)
 }
 
 fn raw_to_slint_image(raw: RawImageData) -> slint::Image {
@@ -1823,6 +2163,8 @@ fn clear_quicklook_noactivate(hwnd: HWND) {
     }
 }
 
+const QL_HEADER_HEIGHT_LOGICAL: f32 = 46.0;
+
 fn viewport_screen_rect(hwnd: HWND) -> RECT {
     // SAFETY: Запрос границ окна и DPI для расчёта области контента под шапкой.
     unsafe {
@@ -1830,7 +2172,7 @@ fn viewport_screen_rect(hwnd: HWND) -> RECT {
         let _ = GetWindowRect(hwnd, &mut rc);
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        let header_px = (42.0 * scale).round() as i32 + 1;
+        let header_px = (QL_HEADER_HEIGHT_LOGICAL * scale).round() as i32 + 1;
         RECT {
             left: rc.left + 1,
             top: rc.top + header_px,
@@ -1861,29 +2203,27 @@ fn to_slint_code_lines(lines: Vec<quick_look::HighlightLineData>) -> ModelRc<Hig
     ModelRc::new(VecModel::from(code_models))
 }
 
-fn apply_theme_to_windows(settings: &SettingsWindow, ql: &QuickLookWindow, theme_mode: &str) {
-    let theme = detect_system_theme(theme_mode);
+fn apply_theme_to_windows(
+    settings: &SettingsWindow,
+    ql: &QuickLookWindow,
+    theme_mode: &str,
+    accent_preset: &str,
+) {
+    let theme = detect_theme_with_accent(theme_mode, accent_preset);
     let accent = slint::Color::from_rgb_u8(theme.accent_rgb[0], theme.accent_rgb[1], theme.accent_rgb[2]);
     settings.set_dark_mode(theme.is_dark);
     settings.set_accent_color(accent);
-    apply_theme_to_quicklook(ql, theme_mode);
+    apply_theme_to_quicklook(ql, theme_mode, accent_preset);
 }
 
-fn apply_theme_to_quicklook(ql: &QuickLookWindow, theme_mode: &str) {
-    let theme = detect_system_theme(theme_mode);
+fn apply_theme_to_quicklook(ql: &QuickLookWindow, theme_mode: &str, accent_preset: &str) {
+    let theme = detect_theme_with_accent(theme_mode, accent_preset);
     let accent = slint::Color::from_rgb_u8(theme.accent_rgb[0], theme.accent_rgb[1], theme.accent_rgb[2]);
     ql.set_dark_mode(theme.is_dark);
     ql.set_accent_color(accent);
 }
 
 fn sync_fx_to_settings_ui(ui: &SettingsWindow, cfg: &ExplorerFxConfig) {
-    ui.set_fx_enabled(cfg.opacity_enabled);
-    ui.set_fx_active_opacity(cfg.active_opacity as i32);
-    ui.set_fx_inactive_opacity(cfg.inactive_opacity as i32);
-    ui.set_fx_border_mode(cfg.border_mode.as_index());
-    ui.set_fx_always_on_top(cfg.always_on_top);
-    ui.set_fx_hide_focus_border(cfg.hide_focus_rect);
-    ui.set_fx_zebra_stripes(cfg.zebra_stripes);
     ui.set_fx_folder_size_enabled(cfg.folder_size_enabled);
     ui.set_fx_io_load(cfg.io_load.as_index());
     ui.set_fx_include_network(!cfg.skip_network_drives);
@@ -1894,6 +2234,8 @@ fn sync_fx_to_settings_ui(ui: &SettingsWindow, cfg: &ExplorerFxConfig) {
         "light" => 2,
         _ => 0,
     });
+    ui.set_accent_preset(AccentPreset::from_str_key(&cfg.accent_preset).as_index());
+    ui.set_auto_check_updates(cfg.auto_check_updates);
 
     let ev_status = if is_everything_ipc_available() {
         "Voidtools Everything: подключён (мгновенные размеры папок)"
@@ -1984,7 +2326,11 @@ fn trigger_glass_kill_switch() -> GlassLivePayload {
 
 fn sync_glass_to_settings_ui(ui: &SettingsWindow, payload: &GlassLivePayload) {
     let cfg = payload.config.clamped();
-    ui.set_glass_mode(glass_ui::mode_to_index(cfg.mode));
+    let mode_idx = match cfg.mode {
+        ExplorerBackdropMode::Glass => 2,
+        ExplorerBackdropMode::Layered | ExplorerBackdropMode::Off => 0,
+    };
+    ui.set_glass_mode(mode_idx);
     ui.set_glass_kill_switch_active(payload.kill_switch);
     let (badge, detail) = glass_ui::format_backend_status(&payload.capability, payload.kill_switch);
     ui.set_glass_backend_badge(badge.into());
@@ -2065,6 +2411,9 @@ fn refresh_folders_in_settings(
     let q = search_query.trim().to_lowercase();
     let tf = tag_filter.trim();
     let mut entries = Vec::new();
+    let total_items = registry.all().len() as i32;
+    let total_folders = registry.all().iter().filter(|r| r.is_dir.unwrap_or(true)).count() as i32;
+    let total_files = total_items - total_folders;
 
     for r in registry.all() {
         let is_dir = r.is_dir.unwrap_or(true);
@@ -2099,31 +2448,70 @@ fn refresh_folders_in_settings(
             String::new()
         };
 
+        let display_name = r
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&path_str)
+            .to_string();
+        let parent_dir = r
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
         entries.push(FolderEntry {
             path: path_str.into(),
+            display_name: display_name.into(),
+            parent_dir: parent_dir.into(),
             tag: tags_display.into(),
             updated_at: date_str.into(),
             size_text: size_text.into(),
             is_dir,
         });
     }
+    ui.set_total_items_count(total_items);
+    ui.set_total_folders_count(total_folders);
+    ui.set_total_files_count(total_files);
     ui.set_folders_list(ModelRc::new(VecModel::from(entries)));
 }
 
-fn refresh_tags_in_settings(ui: &SettingsWindow, store: &TagsStore) {
-    let slint_strings: Vec<slint::SharedString> = store
-        .tags()
+fn refresh_tags_in_settings(ui: &SettingsWindow, store: &TagsStore, registry: &FolderRegistry) {
+    let mut merged_tags: Vec<String> = store.tags().to_vec();
+    for rec in registry.all() {
+        for t in rec.effective_tags() {
+            if !merged_tags.iter().any(|existing| existing == &t) {
+                merged_tags.push(t);
+            }
+        }
+    }
+    let slint_strings: Vec<slint::SharedString> = merged_tags
         .iter()
         .map(|s| slint::SharedString::from(s.as_str()))
         .collect();
+    ui.set_total_tags_count(slint_strings.len() as i32);
     ui.set_tags_list(ModelRc::new(VecModel::from(slint_strings)));
 
     let tag_items: Vec<TagEntryItem> = store
         .items()
         .iter()
-        .map(|t| TagEntryItem {
-            name: t.name.as_str().into(),
-            color_hex: t.color_hex.clone().unwrap_or_default().into(),
+        .map(|t| {
+            let parsed = t.color_hex.as_deref().and_then(parse_hex_color);
+            let usage_count = registry
+                .all()
+                .iter()
+                .filter(|r| r.effective_tags().iter().any(|rt| rt == &t.name))
+                .count() as i32;
+            TagEntryItem {
+                name: t.name.as_str().into(),
+                color_hex: t.color_hex.clone().unwrap_or_default().into(),
+                has_color: parsed.is_some(),
+                tag_color: parsed
+                    .map(|[r, g, b]| slint::Color::from_rgb_u8(r, g, b))
+                    .unwrap_or_else(|| slint::Color::from_rgb_u8(139, 92, 246)),
+                usage_count,
+            }
         })
         .collect();
     ui.set_tag_entries(ModelRc::new(VecModel::from(tag_items)));
@@ -2245,7 +2633,7 @@ fn calculate_adaptive_window_size(img_w: u32, img_h: u32, work_rect: RECT) -> (i
 
     let max_w = (screen_w * 75 / 100).min(1400);
     let max_h = (screen_h * 80 / 100).min(900);
-    let header_h = 42;
+    let header_h = QL_HEADER_HEIGHT_LOGICAL.round() as i32;
     let max_content_h = max_h - header_h;
 
     let aspect = img_w as f32 / img_h.max(1) as f32;
@@ -2269,18 +2657,6 @@ fn calculate_adaptive_window_size(img_w: u32, img_h: u32, work_rect: RECT) -> (i
     (target_w, target_h)
 }
 
-fn apply_dwm_dark_flag(hwnd: HWND, is_dark: bool) {
-    unsafe {
-        let dark: i32 = if is_dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as _,
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
 fn apply_window_styling_and_position(
     hwnd: HWND,
     width: i32,
@@ -2292,15 +2668,7 @@ fn apply_window_styling_and_position(
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_NOACTIVATE.0 as isize));
 
-        apply_dwm_dark_flag(hwnd, is_dark);
-
-        let corner: i32 = DWMWCP_ROUND.0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as _,
-            std::mem::size_of::<i32>() as u32,
-        );
+        apply_studio_window_chrome(hwnd, is_dark, true);
 
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -2335,7 +2703,7 @@ fn clamp_rect_to_work_area(rect: RECT, work: RECT) -> (i32, i32) {
     (rect.left.clamp(work.left, max_x), rect.top.clamp(work.top, max_y))
 }
 
-fn ensure_settings_window_visible_and_repainted(ui: &SettingsWindow, hwnd: HWND) {
+fn ensure_settings_window_visible_and_repainted(ui: &SettingsWindow, hwnd: HWND, is_dark: bool) {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() {
@@ -2355,27 +2723,15 @@ fn ensure_settings_window_visible_and_repainted(ui: &SettingsWindow, hwnd: HWND)
         }
     }
 
-    let sz = ui.window().size();
-    if sz.width > 0 && sz.height > 0 {
-        ui.window()
-            .set_size(slint::PhysicalSize::new(sz.width, sz.height + 1));
-        let weak = ui.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
-            if let Some(w) = weak.upgrade() {
-                w.window().set_size(sz);
-                w.window().request_redraw();
-            }
-        });
-    } else {
-        ui.window().request_redraw();
-    }
+    apply_studio_window_chrome(hwnd, is_dark, true);
+    ui.window().request_redraw();
 
     unsafe {
         let _ = RedrawWindow(
             hwnd,
             None,
             None,
-            RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
         );
     }
 }

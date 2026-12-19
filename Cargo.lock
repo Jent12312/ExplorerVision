@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "explorer-glass-core",
  "explorer-glass-dwm",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-shell"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "explorer-glass-core",
  "explorer-glass-dwm",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-tray"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "cfb",
  "csv",
@@ -1317,11 +1317,12 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-ui"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "explorer-tags-core",
  "image",
  "rfd",
+ "serde_json",
  "slint",
  "slint-build",
  "windows 0.58.0",

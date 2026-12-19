@@ -36,15 +36,15 @@ pub fn escape_html(s: &str) -> String {
 fn theme_vars_css(dark_mode: bool, accent_hex: &str) -> String {
     let (bg, card, border, text, muted, code_bg, zebra) = if dark_mode {
         (
-            "#101012", "#18181b", "#27272a", "#f4f4f5", "#a1a1aa", "#16161a", "#141418",
+            "#0d0d12", "#15151d", "#262633", "#f4f4f7", "#858598", "#111118", "#13131b",
         )
     } else {
         (
-            "#f4f4f5", "#ffffff", "#e4e4e7", "#09090b", "#52525b", "#f8fafc", "#f9fafb",
+            "#f5f6fa", "#ffffff", "#e2e5ed", "#0c0c12", "#6b6e7d", "#f1f3f8", "#f8f9fc",
         )
     };
     format!(
-        ":root {{ --bg: {bg}; --card: {card}; --border: {border}; --text: {text}; --muted: {muted}; --code-bg: {code_bg}; --zebra: {zebra}; --accent: {accent_hex}; color-scheme: {scheme}; }}",
+        ":root {{ --bg: {bg}; --card: {card}; --border: {border}; --text: {text}; --muted: {muted}; --code-bg: {code_bg}; --zebra: {zebra}; --accent: {accent_hex}; --accent-soft: color-mix(in srgb, {accent_hex} 14%, transparent); color-scheme: {scheme}; }}",
         scheme = if dark_mode { "dark" } else { "light" }
     )
 }
@@ -221,9 +221,10 @@ pub fn render_code_page_html(
 {vars}
 {base}
 body {{ display: flex; flex-direction: column; height: 100vh; }}
-.code-wrap {{ flex: 1; overflow: auto; background: #101012; padding: 8px 0; }}
+.code-wrap {{ flex: 1; overflow: auto; background: #0d0d12; padding: 8px 0; }}
 table.code {{ width: 100%; border-collapse: collapse; font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; line-height: 20px; }}
-td.ln {{ width: 48px; min-width: 48px; padding: 0 10px 0 8px; text-align: right; color: #52525b; border-right: 1px solid #242428; user-select: none; vertical-align: top; }}
+table.code tr:hover {{ background: rgba(255,255,255,0.03); }}
+td.ln {{ width: 48px; min-width: 48px; padding: 0 10px 0 8px; text-align: right; color: #525264; border-right: 1px solid #22222d; user-select: none; vertical-align: top; }}
 td.cd {{ padding: 0 14px 0 12px; white-space: pre; color: #e4e4e7; }}
 .footer {{ height: 26px; min-height: 26px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: var(--card); border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }}
 </style>
@@ -304,7 +305,7 @@ table.csv td {{ padding: 6px 10px; border-bottom: 1px solid var(--border); borde
 table.csv td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
 table.csv th.rn, table.csv td.rn {{ width: 48px; min-width: 48px; text-align: right; color: var(--muted); user-select: none; font-variant-numeric: tabular-nums; background: var(--card); }}
 table.csv tbody tr:nth-child(even) {{ background: var(--zebra); }}
-table.csv tbody tr:hover {{ background: rgba(139,92,246,0.08); }}
+table.csv tbody tr:hover {{ background: var(--accent-soft); }}
 .footer {{ height: 26px; min-height: 26px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: var(--card); border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }}
 .toast {{ position: fixed; right: 14px; bottom: 36px; padding: 6px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--accent); color: var(--text); font-size: 11px; opacity: 0; pointer-events: none; transition: opacity 150ms; }}
 .toast.show {{ opacity: 1; }}

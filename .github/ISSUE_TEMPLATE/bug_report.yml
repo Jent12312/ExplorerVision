@@ -18,7 +18,7 @@ body:
     id: app_version
     attributes:
       label: Версия ExplorerVision
-      placeholder: "v2.2.0"
+      placeholder: "v2.3.0"
     validations:
       required: true
   - type: textarea

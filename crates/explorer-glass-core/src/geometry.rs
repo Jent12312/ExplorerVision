@@ -1,10 +1,61 @@
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, GW_HWNDNEXT,
     GW_HWNDPREV,
 };
+
+/// RAII guard temporarily switching the current thread to Per-Monitor DPI Aware V2
+/// so `GetWindowRect`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `SetWindowPos`, and virtual-screen
+/// metrics operate in true physical pixels even inside DPI-unaware / system-aware Explorer threads.
+pub struct DpiContextGuard {
+    prev: Option<DPI_AWARENESS_CONTEXT>,
+}
+
+impl DpiContextGuard {
+    pub fn enter_pm_v2() -> Self {
+        // SAFETY: Switching the current thread DPI awareness context to PMv2 and saving the previous one to restore on Drop.
+        let prev = unsafe {
+            let cur = GetThreadDpiAwarenessContext();
+            if AreDpiAwarenessContextsEqual(cur, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() {
+                None
+            } else {
+                let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                if old.is_invalid() {
+                    None
+                } else {
+                    Some(old)
+                }
+            }
+        };
+        Self { prev }
+    }
+}
+
+impl Drop for DpiContextGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.prev.take() {
+            // SAFETY: Restoring the thread's original DPI awareness context saved by `enter_pm_v2`.
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(old);
+            }
+        }
+    }
+}
+
+/// Returns `true` when the calling thread is already Per-Monitor DPI Aware V2.
+pub fn is_thread_per_monitor_v2() -> bool {
+    // SAFETY: Stateless query of the current thread's DPI awareness context.
+    unsafe {
+        let cur = GetThreadDpiAwarenessContext();
+        AreDpiAwarenessContextsEqual(cur, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+    }
+}
 
 /// Computes the DirectComposition visual offset aligning the virtual-desktop-origin backdrop to `window_rect`.
 pub fn compute_backdrop_offset(window_rect: RECT, virtual_left: i32, virtual_top: i32) -> (f32, f32) {

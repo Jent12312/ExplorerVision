@@ -21,7 +21,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
 use explorer_tags_core::{
-    calculate_folder_size, desktop_ini::decode_ini_bytes, detect_system_theme, format_size_human,
+    calculate_folder_size, desktop_ini::decode_ini_bytes, detect_theme_with_accent,
+    format_size_human,
     FolderRegistry, FolderSizeOptions,
 };
 use windows::core::HSTRING;
@@ -277,7 +278,7 @@ pub fn load_pdf_page_preview(path: &Path, page_index: u32) -> Option<FilePreview
 
 fn current_theme_colors() -> (bool, String) {
     let cfg = explorer_fx::get_config();
-    let theme = detect_system_theme(&cfg.theme_mode);
+    let theme = detect_theme_with_accent(&cfg.theme_mode, &cfg.accent_preset);
     let [r, g, b] = theme.accent_rgb;
     (theme.is_dark, format!("#{r:02x}{g:02x}{b:02x}"))
 }

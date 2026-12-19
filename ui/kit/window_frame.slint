@@ -1,0 +1,275 @@
+import { StudioTheme } from "tokens.slint";
+import { IconClose, IconMaximize, IconMinimize, IconRestore } from "icons.slint";
+
+export component WindowDragArea inherits TouchArea {
+    width: 100%;
+    height: 100%;
+    callback drag-started();
+    callback drag-moved();
+    callback drag-ended();
+
+    pointer-event(ev) => {
+        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+            root.drag-started();
+        } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+            root.drag-ended();
+        }
+    }
+
+    moved => {
+        if (self.pressed) {
+            root.drag-moved();
+        }
+    }
+}
+
+export component WindowCaptionButtons inherits HorizontalLayout {
+    in property <bool> show-maximize: true;
+    in property <bool> maximized: false;
+    callback minimize-clicked();
+    callback maximize-clicked();
+    callback close-clicked();
+
+    horizontal-stretch: 0;
+    width: show-maximize ? 92px : 60px;
+    spacing: 4px;
+    alignment: end;
+
+    Rectangle {
+        width: 28px;
+        height: 26px;
+        border-radius: 6px;
+        background: touch-min.pressed ? StudioTheme.pressed-bg : (touch-min.has-hover ? StudioTheme.hover-bg : transparent);
+
+        touch-min := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { minimize-clicked(); }
+        }
+
+        IconMinimize {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            icon-color: touch-min.has-hover ? StudioTheme.text-primary : StudioTheme.text-muted;
+        }
+    }
+
+    if show-maximize : Rectangle {
+        width: 28px;
+        height: 26px;
+        border-radius: 6px;
+        background: touch-max.pressed ? StudioTheme.pressed-bg : (touch-max.has-hover ? StudioTheme.hover-bg : transparent);
+
+        touch-max := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { maximize-clicked(); }
+        }
+
+        if !maximized : IconMaximize {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            icon-color: touch-max.has-hover ? StudioTheme.text-primary : StudioTheme.text-muted;
+        }
+
+        if maximized : IconRestore {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            icon-color: touch-max.has-hover ? StudioTheme.text-primary : StudioTheme.text-muted;
+        }
+    }
+
+    Rectangle {
+        width: 28px;
+        height: 26px;
+        border-radius: 6px;
+        background: touch-close.pressed ? StudioTheme.danger-soft.darker(0.15) : (touch-close.has-hover ? StudioTheme.danger-soft : transparent);
+
+        touch-close := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { close-clicked(); }
+        }
+
+        IconClose {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            icon-color: touch-close.has-hover ? StudioTheme.danger : StudioTheme.text-muted;
+        }
+    }
+}
+
+export component StudioWindowFrame inherits Rectangle {
+    in property <bool> maximized: false;
+    in property <bool> resizable: true;
+    callback resize-started(int);
+    callback resize-moved();
+    callback resize-ended();
+
+    border-radius: maximized ? 0px : StudioTheme.radius-window;
+    background: StudioTheme.window-bg;
+    border-width: maximized ? 0px : 1px;
+    border-color: StudioTheme.border-subtle;
+    clip: true;
+
+    // Световой 1px верхний блик всей стеклянной оболочки
+    if !maximized : Rectangle {
+        x: 1px;
+        y: 0px;
+        width: max(0px, parent.width - 2px);
+        height: 1px;
+        background: StudioTheme.edge-specular;
+    }
+
+    @children
+
+    // Невидимые зоны ресайза (Win32 HTLEFT=10 .. HTBOTTOMRIGHT=17)
+    if resizable && !maximized : Rectangle {
+        x: 0px;
+        y: 10px;
+        width: 5px;
+        height: max(0px, parent.height - 20px);
+        background: transparent;
+        TouchArea {
+            mouse-cursor: ew-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(10);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: parent.width - 5px;
+        y: 10px;
+        width: 5px;
+        height: max(0px, parent.height - 20px);
+        background: transparent;
+        TouchArea {
+            mouse-cursor: ew-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(11);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 20px);
+        height: 5px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: ns-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(12);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: 10px;
+        y: parent.height - 5px;
+        width: max(0px, parent.width - 20px);
+        height: 5px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: ns-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(15);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 10px;
+        height: 10px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: nwse-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(13);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: parent.width - 10px;
+        y: 0px;
+        width: 10px;
+        height: 10px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: nesw-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(14);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: 0px;
+        y: parent.height - 10px;
+        width: 10px;
+        height: 10px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: nesw-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(16);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+
+    if resizable && !maximized : Rectangle {
+        x: parent.width - 10px;
+        y: parent.height - 10px;
+        width: 10px;
+        height: 10px;
+        background: transparent;
+        TouchArea {
+            mouse-cursor: nwse-resize;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    resize-started(17);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    resize-ended();
+                }
+            }
+            moved => { if (self.pressed) { resize-moved(); } }
+        }
+    }
+}

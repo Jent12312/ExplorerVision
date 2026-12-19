@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.2.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.0" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -18,7 +18,7 @@
   &nbsp;·&nbsp;
   <strong>Русский</strong>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.2.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Скачать установщик (v2.3.0)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Журнал изменений</a>
   &nbsp;·&nbsp;
@@ -43,7 +43,7 @@
 | **Стекло Проводника и панели задач** | Аппаратное текстурное стекло **DirectComposition** на Windows 10 и 11 (блюр `0–60 px`, зерно Blue Noise, скруглённые углы, кастомный оверлей кнопок заголовка, стекло панели задач) |
 | **Теги и цвета файлов/папок** | Мульти-теги для любых файлов (NTFS ADS) и папок (`desktop.ini`), нативные колонки **«Теги»** (`System.Keywords`) и **«Тег проекта»**, группировка, сортировка и студия 8-слойных `.ico` |
 | **Нативные размеры папок** | Реальные размеры папок прямо в колонке **«Размер»** (`байт / КБ / МБ / ГБ / ТБ`), IPC к Everything (`< 1 мс`) или быстрый Win32-обход с bottom-up кэшем |
-| **Explorer FX** | Зебра-строки в списке (`dui70.dll`), прозрачность активного/неактивного окна, режимы без рамок (перетаскивание по `Alt + ЛКМ`), `Always on Top` и скрытие рамки фокуса |
+| **Explorer FX** | Зебра-строки в списке (`dui70.dll`), скрытие рамки фокуса и нативная интеграция в интерфейс Проводника |
 | **QuickLook по Пробелу** | Мгновенный предпросмотр на базе WebView2: подсветка кода, Markdown, сортируемые таблицы CSV/TSV/XLSX, чистый PDF, офлайн 3D (`.obj`/`.stl`/`.glb`), медиаплеер и RAW/HEIC/SVG |
 
 <p align="center">
@@ -58,7 +58,7 @@
 
 ## Установка и обновление
 
-1. Скачайте **`ExplorerVision_Setup_v2.2.0.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
+1. Скачайте **`ExplorerVision_Setup_v2.3.0.exe`** со страницы [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
 2. Запустите установщик — **права администратора не требуются** (установка в `%LOCALAPPDATA%\Programs\ExplorerTags`, данные в `%APPDATA%\ExplorerTags`).
 3. Оставьте включённой опцию **«Показать столбец «Теги» в уже открытых папках»**, чтобы колонка **«Теги»** сразу появилась во всех папках.
 4. Обновление с **ExplorerTags v2.0.0** проходит автоматически и сохраняет все ваши теги, пользовательские иконки и настройки.
@@ -73,11 +73,22 @@
 * **Нативная интеграция с Проводником:** Отображение в колонках **«Тег проекта»** (`ExplorerTags.ProjectTag`) и **«Теги»** (`System.Keywords`) с группировкой, сортировкой, панелью подробностей (`PreviewDetails` / `FullDetails`) и всплывающими подсказками (`InfoTip`). Объединение с родными метаданными (`.jpg`, `.docx`, `.mp4` и др.) без дубликатов.
 * **Столбец «Теги» по умолчанию:** При установке/регистрации `ExplorerTags.dll` стандартные шаблоны папок (`Generic`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `StorageProvider*`, `LibraryFolder`) получают столбец `System.Keywords` сразу после «Размер» (аккуратно удаляется при деинсталляции).
 * **Мульти-теги и цвета по умолчанию:** Можно назначать сразу несколько тегов на объект; при выборе тега у папки автоматически подставляется закреплённый за ним цвет.
-* **Студия цвета папок (RGB / HSL / ChooseColorW):** Генерация 8-слойных `.ico` (16×16 – 256×256) прямо в памяти, 24 предустановленных оттенка и каталог готовых иконок.
-* **Защита от переименования (NTFS File ID):** Отслеживание 128-битного `FILE_ID_128` сохраняет привязку тегов при переименовании и перемещении папок.
+* **Студия цвета папок (2D HSV / HEX и иконки Violet):** Генерация 8-слойных `.ico` (16×16 – 256×256) прямо в памяти с помощью встроенного 2D HSV / HEX пикера, 6 фирменных иконок семейства Violet (`Violet`, `Indigo`, `Lavender`, `Magenta`, `Cyan`, `Emerald`) и каталог классических папок.
+* **Защита от переименования (NTFS File ID):** Отслеживание 128-битного `FILE_ID_128` сохраняет привязку тегов при переименования и перемещении папок.
 
 <p align="center">
-  <img src="docs/screenshots/folder-customizer.png" alt="Окно настройки цвета и тегов папки ExplorerVision" width="680" />
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/folder-customizer.png" alt="Окно настройки папки ExplorerVision — фирменные иконки Violet и теги" width="420" /><br />
+        <sub><strong>Фирменные иконки и теги</strong> — набор Violet и быстрый выбор тегов</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/folder-customizer-color.png" alt="Окно настройки папки ExplorerVision — встроенный 2D HSV-пикер цвета" width="420" /><br />
+        <sub><strong>Встроенный 2D HSV / HEX пикер</strong> — точная настройка цвета папки и символа</sub>
+      </td>
+    </tr>
+  </table>
 </p>
 
 ### 2. Размер папок в родной колонке «Размер» (`System.Size`)
@@ -95,17 +106,17 @@
 
 ### 3. Стекло Проводника (DirectComposition) и кастомизация UI (`ExplorerTags.dll`)
 Встроенный резолвер PDB-символов (`pe_symbols.rs` с кэшированием RVA в `%APPDATA%\ExplorerTags\symbol_offsets.json`), `minhook` и собственный композитор **DirectComposition** преображают Проводник и панель задач нативно:
-* **Текстурное стекло для Проводника и панели задач:** размытие по Гауссу (`0–60 px`), насыщенность (`0–200%`), процедурное зерно Blue Noise (`Мелкий песок`, `Крупный мат`, `Морозное стекло`), раздельный HEX-цвет и плотность тонировки для тёмной и светлой тем, блик кромки `1 px`, DPI-скругление углов (`0–24 px`), кастомный оверлей кнопок (`_ / □ / ❐ / ×`) и ресайз по всем краям/углам.
-* **Стекло панели задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`):** единый профиль по умолчанию или 4 раздельных состояния (`Рабочий стол`, `Обычные окна`, `Развёрнутое`, `Пуск / Поиск`) с GPU-анимацией и защитой `SetWindowCompositionAttribute`.
+* **Текстурное стекло для Проводника и панели задач:** размытие по Гауссу (`0–60 px`), насыщенность (`0–200%`), процедурное зерно Blue Noise (`Мелкий песок`, `Крупный мат`, `Морозное`), раздельный HEX-цвет и плотность тонировки для тёмной и светлой тем, блик кромки `1 px`, DPI-скругление углов (`0–24 px`), кастомный оверлей кнопок (`_ / □ / ❐ / ×`), синхронизация DPI нескольких мониторов и ресайз по всем краям/углам.
+* **Стекло панели задач (`Shell_TrayWnd` и `Shell_SecondaryTrayWnd`):** единый профиль по умолчанию или 4 раздельных состояния (`Рабочий стол`, `Обычные окна`, `Развёрнутое`, `Пуск / Поиск`) с GPU-анимацией и защитой `SetWindowCompositionAttribute` на основном и дополнительных мониторах.
 * **Мгновенные `< 16 мс` настройки и безопасность:** все параметры применяются в реальном времени без перезапуска Проводника, есть пресеты и аварийное отключение по **`Ctrl + Alt + Shift + G`**.
-* **Зебра-строки и окна:** мягкая подсветка строк (`dui70.dll`), прозрачность активного/неактивного окна (30%–100%), режимы без рамок (`Alt + ЛКМ`), `Always on Top` и скрытие рамки фокуса.
+* **Зебра-строки и чистый список:** мягкая подсветка строк (`dui70.dll`) и скрытие пунктирной рамки фокуса.
 
 <p align="center">
-  <img src="docs/screenshots/tray-glass.png" alt="Вкладка «Стекло» в параметрах ExplorerVision" width="740" />
+  <img src="docs/screenshots/tray-glass.png" alt="Вкладка «Стекло и оптика» в параметрах ExplorerVision" width="740" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/tray-explorer-fx.png" alt="Вкладка «Вид Проводника» в параметрах ExplorerVision" width="740" />
+  <img src="docs/screenshots/tray-explorer-fx.png" alt="Вкладка «Размеры папок» в параметрах ExplorerVision" width="740" />
 </p>
 
 ### 4. Быстрый предпросмотр по клавише «Пробел» (QuickLook)
@@ -150,11 +161,15 @@
 </p>
 
 ### 5. Ассистент в системном трее (`explorer-tags-tray`)
-* Вкладка **«Объекты»** со списком всех размеченных папок и файлов, фильтром `Все / Папки / Файлы`, поиском и отображением размера.
-* Управление справочником тегов (и цветами по умолчанию), вкладка **«Вид Проводника»**, настройка профилей нагрузки, темы (`Как в Windows` / `Тёмная` / `Светлая`) и автозапуска (синхронизированного с `StartupApproved\Run`).
+* **Интерфейс Optical Studio** со сворачиваемой боковой панелью: вкладка **«Объекты»** со списком всех размеченных папок и файлов, фильтром `Все / Папки / Файлы`, поиском, отображением размера и автоматической синхронизацией тегов с диском.
+* Управление справочником **«Теги»**, настройками **«Стекло и оптика»**, **«Размеры папок»** и разделом **«Система»** (QuickLook, автозапуск с синхронизацией `StartupApproved\Run`, тема `Как в Windows / Тёмная / Светлая`, акцент студии и встроенное **автообновление через GitHub Releases**).
 
 <p align="center">
-  <img src="docs/screenshots/tray-folders.png" alt="Ассистент в системном трее — список размеченных объектов" width="740" />
+  <img src="docs/screenshots/tray-folders.png" alt="Ассистент в системном трее Optical Studio — список размеченных объектов" width="740" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tray-system.png" alt="Ассистент в системном трее Optical Studio — раздел «Система» и автообновление" width="740" />
 </p>
 
 ---
@@ -166,10 +181,7 @@
 | **Space (Пробел)** | Проводник / Рабочий стол | Открыть / закрыть быстрый предпросмотр (QuickLook) |
 | **Esc** | Окно QuickLook | Закрыть предпросмотр |
 | **Ctrl + F** | QuickLook (режим кода) | Поиск по строкам файла |
-| **Ctrl + Alt + B** | В любом месте | Переключить режим рамок Проводника |
-| **Ctrl + Alt + T** | В любом месте | Включить / выключить прозрачность окон Проводника |
 | **Ctrl + Alt + Shift + G** | В любом месте | Аварийное отключение стекла DirectComposition |
-| **Alt + ЛКМ** | Полный Borderless Проводник | Перетаскивание окна Проводника за любую область |
 | **ПКМ по папке / файлу** | Проводник Windows | Открыть **«Настроить папку...»** или **«Настроить теги файла...»** |
 | **ЛКМ по иконке трея** | Панель задач | Открыть окно параметров ExplorerVision |
 

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.2.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.3.0" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -18,7 +18,7 @@
   &nbsp;·&nbsp;
   <a href="README.ru.md">Русский</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Download Installer (v2.2.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest">Download Installer (v2.3.0)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp;
@@ -43,7 +43,7 @@
 | **Explorer & Taskbar Glass** | Hardware-accelerated **DirectComposition** textured glass on Windows 10 & 11 (`0–60 px` blur, Blue Noise grain, rounded corners, custom caption overlay, Taskbar glass with 4-state or unified mode) |
 | **File & Folder Tags + Colors** | Multi-tags for any file (NTFS ADS) and folder (`desktop.ini`), native **Tags** (`System.Keywords`) & **Project Tag** columns, grouping, sorting, and an 8-layer `.ico` Folder Color Studio |
 | **Native Folder Sizes** | Real folder sizes inside the native **Size** column (`bytes / KB / MB / GB / TB`), `< 1 ms` Everything IPC or native Win32 walker with bottom-up cache |
-| **Explorer FX** | Zebra-striped list rows (`dui70.dll`), per-window active/inactive opacity, borderless modes (`Alt + Left-Click` drag), `Always on Top`, and focus-rect removal |
+| **Explorer FX** | Zebra-striped list rows (`dui70.dll`), focus-rect removal, and native Explorer shell integration |
 | **Spacebar QuickLook** | Instant preview with embedded WebView2, syntax-highlighted code, Markdown, sortable CSV/TSV/XLSX tables, clean PDF, offline 3D (`.obj`/`.stl`/`.glb`), studio media player, and RAW/HEIC/SVG |
 
 <p align="center">
@@ -58,7 +58,7 @@
 
 ## Installation & Upgrade
 
-1. Download **`ExplorerVision_Setup_v2.2.0.exe`** from [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
+1. Download **`ExplorerVision_Setup_v2.3.0.exe`** from [GitHub Releases](https://github.com/Jent12312/ExplorerVision/releases/latest).
 2. Run the installer — **no administrator rights required** (installs per-user into `%LOCALAPPDATA%\Programs\ExplorerTags`, data stored in `%APPDATA%\ExplorerTags`).
 3. Keep **"Show the Tags column in previously opened folders"** checked if you want Explorer to display the **Tags** column immediately across existing folders.
 4. Upgrading from **ExplorerTags v2.0.0** is completely automatic and preserves all your tags, custom icons, and settings.
@@ -73,11 +73,22 @@
 * **Native Explorer Integration:** Displays tags in **Project Tag** (`ExplorerTags.ProjectTag`) and **Tags** (`System.Keywords`) columns with grouping, sorting, Details pane (`PreviewDetails` / `FullDetails`), and `InfoTip` tooltips. Merges cleanly with embedded file metadata (`.jpg`, `.docx`, `.mp4`, etc.) without duplicates.
 * **Tags Column Enabled by Default:** Registering `ExplorerTags.dll` configures Explorer's standard folder templates (`Generic`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `StorageProvider*`, `LibraryFolder`) to show `System.Keywords` right after **Size** (cleanly reverted on uninstall).
 * **Multi-Tags & Default Colors:** Assign multiple tags per item; picking a tag automatically applies its bound default color to folders.
-* **Folder Color Studio (RGB / HSL / ChooseColorW):** Generates 8-layer `.ico` files (16×16 – 256×256) in memory, with 24 presets and a built-in icon gallery.
+* **Folder Color Studio (2D HSV / HEX + Violet Icons):** Generates 8-layer `.ico` files (16×16 – 256×256) in memory using a built-in 2D HSV / HEX color studio, 6 signature Violet-family ExplorerVision icons (`Violet`, `Indigo`, `Lavender`, `Magenta`, `Cyan`, `Emerald`), and a classic icon gallery.
 * **Rename & Move Protection (NTFS File ID):** Tracks 128-bit `FILE_ID_128` so tag bindings survive folder renames and moves.
 
 <p align="center">
-  <img src="docs/screenshots/folder-customizer.png" alt="ExplorerVision folder color and tag customizer" width="680" />
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/folder-customizer.png" alt="ExplorerVision folder customizer — signature Violet icons and tags" width="420" /><br />
+        <sub><strong>Icon Gallery &amp; Tags</strong> — Signature Violet icons &amp; quick tag chips</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/folder-customizer-color.png" alt="ExplorerVision folder customizer — built-in 2D HSV color studio" width="420" /><br />
+        <sub><strong>2D HSV / HEX Color Studio</strong> — Real-time custom folder &amp; symbol tinting</sub>
+      </td>
+    </tr>
+  </table>
 </p>
 
 ### 2. Native Folder Sizes in the «Size» Column (`System.Size`)
@@ -95,17 +106,17 @@
 
 ### 3. Explorer Glass (DirectComposition) & UI Customization (`ExplorerTags.dll`)
 An embedded PDB symbol resolver (`pe_symbols.rs` with cached RVAs in `%APPDATA%\ExplorerTags\symbol_offsets.json`), `minhook`, and a custom **DirectComposition** compositor customize Explorer and the Taskbar natively:
-* **Textured Glass for Explorer & Taskbar:** Real-time Gaussian blur (`0–60 px`), saturation (`0–200%`), procedural Blue Noise grain (`Fine Sand`, `Coarse Matte`, `Rough Frost`), separate Dark/Light HEX tinting, `1 px` specular rim highlight, DPI-aware rounded corners (`0–24 px`), custom caption overlay (`_ / □ / ❐ / ×`), and edge/corner resizing.
-* **Taskbar Glass (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd`):** Unified profile by default or optional 4-state adaptive profiles (`Desktop`, `Normal`, `Maximized`, `Start / Search`) with GPU-animated transitions and `SetWindowCompositionAttribute` protection.
+* **Textured Glass for Explorer & Taskbar:** Real-time Gaussian blur (`0–60 px`), saturation (`0–200%`), procedural Blue Noise grain (`Fine Sand`, `Coarse Matte`, `Rough Frost`), separate Dark/Light HEX tinting, `1 px` specular rim highlight, DPI-aware rounded corners (`0–24 px`), custom caption overlay (`_ / □ / ❐ / ×`), multi-monitor DPI/display sync, and edge/corner resizing.
+* **Taskbar Glass (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd`):** Unified profile by default or optional 4-state adaptive profiles (`Desktop`, `Normal`, `Maximized`, `Start / Search`) with GPU-animated transitions and `SetWindowCompositionAttribute` protection across primary and secondary monitors.
 * **Live `< 16 ms` Settings & Safety:** Tune every parameter in real time via shared-memory IPC without restarting Explorer, switch presets, or press **`Ctrl + Alt + Shift + G`** at any time for an instant emergency kill-switch.
-* **Zebra Stripes & Window FX:** Alternating subtle row highlights (`dui70.dll`), active/inactive opacity (30%–100%), borderless modes (`Alt + Left-Click` dragging), `Always on Top`, and focus-rect removal.
+* **Zebra Stripes & Clean Focus:** Alternating subtle row highlights (`dui70.dll`) and focus-rect removal in Explorer file lists.
 
 <p align="center">
   <img src="docs/screenshots/tray-glass.png" alt="ExplorerVision DirectComposition Glass settings tab" width="740" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/tray-explorer-fx.png" alt="Explorer FX settings tab in ExplorerVision" width="740" />
+  <img src="docs/screenshots/tray-explorer-fx.png" alt="ExplorerVision Folder Sizes settings tab" width="740" />
 </p>
 
 ### 4. Spacebar QuickLook Preview (WebView2 + Native Decoders)
@@ -150,11 +161,15 @@ Press **Space** on any file or folder in Explorer or on the Desktop (with cloud 
 </p>
 
 ### 5. System Tray Assistant (`explorer-tags-tray`)
-* Browse all tagged **Items** (filter by `All / Folders / Files`, search by name/tag, view live folder sizes).
-* Manage the tag dictionary (and default colors), **Explorer FX** settings, disk load profiles, theme (`Windows` / `Dark` / `Light`), and Windows startup (`Run` + `StartupApproved\Run` sync).
+* **Optical Studio UI** with a collapsible sidebar: browse all tagged **Objects** (filter by `All / Folders / Files`, search by name/tag, view live folder sizes) with automatic disk-to-registry tag reconciliation.
+* Manage the **Tags** dictionary, **Glass & Optics**, **Folder Sizes**, and **System** settings (QuickLook, startup synced with `StartupApproved\Run`, theme `Windows / Dark / Light`, studio accent presets, and built-in **GitHub Releases auto-updater**).
 
 <p align="center">
-  <img src="docs/screenshots/tray-folders.png" alt="ExplorerVision system tray assistant — tagged items list" width="740" />
+  <img src="docs/screenshots/tray-folders.png" alt="ExplorerVision Optical Studio — tagged objects list" width="740" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tray-system.png" alt="ExplorerVision Optical Studio — System and Auto-Update settings" width="740" />
 </p>
 
 ---
@@ -166,10 +181,7 @@ Press **Space** on any file or folder in Explorer or on the Desktop (with cloud 
 | **Space** | File Explorer / Desktop | Open / close QuickLook preview |
 | **Esc** | QuickLook window | Close preview |
 | **Ctrl + F** | QuickLook (code view) | Search lines in file |
-| **Ctrl + Alt + B** | Global | Cycle Explorer window border mode |
-| **Ctrl + Alt + T** | Global | Toggle Explorer window transparency |
 | **Ctrl + Alt + Shift + G** | Global | Emergency Glass kill-switch (instantly disable DirectComposition glass) |
-| **Alt + Left-Click** | Full Borderless Explorer | Drag Explorer window from anywhere |
 | **Right-click folder / file** | File Explorer | Open **Customize folder** or **Configure file tags** dialog |
 | **Left-click tray icon** | Taskbar | Open ExplorerVision settings window |
 

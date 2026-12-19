@@ -1,0 +1,305 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { AiryBadge, StudioButton, StudioCard, StudioInput } from "kit/controls.slint";
+
+export struct TagEntryItem {
+    name: string,
+    color_hex: string,
+    has_color: bool,
+    tag_color: color,
+    usage_count: int,
+}
+
+export component TagsPaletteView inherits VerticalLayout {
+    in property <[TagEntryItem]> tag-entries: [];
+    in-out property <string> new-tag-input: "";
+    in-out property <string> new-tag-color-hex: "";
+    in-out property <string> editing-tag-name: "";
+
+    callback add-tag-clicked(string, string);
+    callback update-tag-color-clicked(string, string);
+    callback delete-tag-clicked(string);
+
+    spacing: 12px;
+
+    StudioCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            Text {
+                text: "Создать тег проекта";
+                font-family: StudioTheme.font-ui;
+                font-size: 13px;
+                font-weight: 600;
+                color: StudioTheme.text-primary;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                StudioInput {
+                    placeholder-text: "Название тега...";
+                    text <=> new-tag-input;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    accepted(txt) => {
+                        if txt != "" {
+                            add-tag-clicked(txt, new-tag-color-hex);
+                            new-tag-input = "";
+                            new-tag-color-hex = "";
+                        }
+                    }
+                }
+
+                StudioInput {
+                    prefix-text: "#";
+                    placeholder-text: "HEX";
+                    text <=> new-tag-color-hex;
+                    monospace: true;
+                    width: 108px;
+                }
+
+                StudioButton {
+                    text: "Добавить";
+                    primary: true;
+                    clicked => {
+                        if new-tag-input != "" {
+                            add-tag-clicked(new-tag-input, new-tag-color-hex);
+                            new-tag-input = "";
+                            new-tag-color-hex = "";
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: "Быстрый цвет:";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                for hex in ["8B5CF6", "6366F1", "38BDF8", "10B981", "F59E0B", "EF4444", "EC4899", "64748B"] : Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: transparent;
+                    border-width: new-tag-color-hex == hex || new-tag-color-hex == ("#" + hex) ? 1.5px : 1px;
+                    border-color: new-tag-color-hex == hex || new-tag-color-hex == ("#" + hex) ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+                    Rectangle {
+                        x: 3px;
+                        y: 3px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 3px;
+                        background: hex == "8B5CF6" ? #8b5cf6 :
+                                    hex == "6366F1" ? #6366f1 :
+                                    hex == "38BDF8" ? #38bdf8 :
+                                    hex == "10B981" ? #10b981 :
+                                    hex == "F59E0B" ? #f59e0b :
+                                    hex == "EF4444" ? #ef4444 :
+                                    hex == "EC4899" ? #ec4899 : #64748b;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { new-tag-color-hex = hex; }
+                    }
+                }
+
+                StudioButton {
+                    text: "Без цвета";
+                    compact: true;
+                    clicked => { new-tag-color-hex = ""; }
+                }
+            }
+        }
+    }
+
+    if editing-tag-name != "" : StudioCard {
+        elevated: true;
+
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            Text {
+                text: "Цвет «" + editing-tag-name + "»:";
+                font-family: StudioTheme.font-ui;
+                font-size: 12px;
+                font-weight: 600;
+                color: StudioTheme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+
+            for hex in ["8B5CF6", "6366F1", "38BDF8", "10B981", "F59E0B", "EF4444", "EC4899", "64748B"] : Rectangle {
+                width: 20px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: StudioTheme.border-subtle;
+
+                Rectangle {
+                    x: 3px;
+                    y: 3px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 3px;
+                    background: hex == "8B5CF6" ? #8b5cf6 :
+                                hex == "6366F1" ? #6366f1 :
+                                hex == "38BDF8" ? #38bdf8 :
+                                hex == "10B981" ? #10b981 :
+                                hex == "F59E0B" ? #f59e0b :
+                                hex == "EF4444" ? #ef4444 :
+                                hex == "EC4899" ? #ec4899 : #64748b;
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        update-tag-color-clicked(editing-tag-name, hex);
+                        editing-tag-name = "";
+                    }
+                }
+            }
+
+            StudioButton {
+                text: "Сбросить";
+                compact: true;
+                clicked => {
+                    update-tag-color-clicked(editing-tag-name, "");
+                    editing-tag-name = "";
+                }
+            }
+
+            StudioButton {
+                text: "Готово";
+                compact: true;
+                clicked => { editing-tag-name = ""; }
+            }
+        }
+    }
+
+    StudioCard {
+        vertical-stretch: 1;
+        min-height: 0px;
+
+        ScrollView {
+            width: 100%;
+            height: 100%;
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 5px;
+                alignment: start;
+
+                for entry in tag-entries : Rectangle {
+                    height: 44px;
+                    border-radius: 7px;
+                    background: editing-tag-name == entry.name ? StudioTheme.accent-soft :
+                                (touch-tag.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated);
+                    border-width: 1px;
+                    border-color: editing-tag-name == entry.name ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                    touch-tag := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+
+                            if entry.has_color : Rectangle {
+                                width: 4px;
+                                height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2px;
+                                background: entry.tag_color;
+                            }
+
+                            if !entry.has_color : Rectangle {
+                                width: 4px;
+                                height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2px;
+                                background: StudioTheme.border-strong;
+                            }
+
+                            Text {
+                                text: entry.name;
+                                font-family: StudioTheme.font-ui;
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: StudioTheme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            AiryBadge {
+                                text: entry.usage_count + " шт.";
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            if entry.color_hex != "" : Text {
+                                text: entry.color_hex;
+                                font-family: StudioTheme.font-mono;
+                                font-size: 11px;
+                                color: StudioTheme.text-muted;
+                                vertical-alignment: center;
+                            }
+
+                            StudioButton {
+                                text: "Цвет";
+                                compact: true;
+                                selected: editing-tag-name == entry.name;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    if (editing-tag-name == entry.name) {
+                                        editing-tag-name = "";
+                                    } else {
+                                        editing-tag-name = entry.name;
+                                    }
+                                }
+                            }
+
+                            StudioButton {
+                                text: "Удалить";
+                                compact: true;
+                                destructive: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    if (editing-tag-name == entry.name) {
+                                        editing-tag-name = "";
+                                    }
+                                    delete-tag-clicked(entry.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

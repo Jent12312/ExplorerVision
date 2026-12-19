@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{COLORREF, GENERIC_READ, RECT};
+use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, LPARAM, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -17,7 +17,9 @@ use windows::Win32::Graphics::DirectComposition::IDCompositionSurface;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, GetSysColor, COLOR_DESKTOP, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
@@ -35,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::graphics::{GlassError, GlassGraphicsContext};
 
-const MAX_WALLPAPER_DIM: u32 = 2560;
+const MAX_WALLPAPER_DIM: u32 = 4096;
 const MAX_DECODE_DIM: u32 = 16384;
 
 #[derive(Clone)]
@@ -259,7 +261,45 @@ fn fallback_wallpaper_path() -> Option<PathBuf> {
     None
 }
 
+unsafe extern "system" fn enum_display_monitor_rects_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points to a valid `Vec<RECT>` for the synchronous `EnumDisplayMonitors` call.
+    let rects = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hmon` is a valid monitor handle and `mi.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        let rc = mi.rcMonitor;
+        if rc.right > rc.left && rc.bottom > rc.top {
+            rects.push(rc);
+        }
+    }
+    BOOL(1)
+}
+
+fn enumerate_active_monitor_rects() -> Vec<RECT> {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    let mut rects: Vec<RECT> = Vec::new();
+    // SAFETY: `enum_display_monitor_rects_proc` and `rects` remain valid during `EnumDisplayMonitors`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_display_monitor_rects_proc),
+            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+        );
+    }
+    rects
+}
+
 fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
     // SAFETY: Querying system desktop background color via `GetSysColor(COLOR_DESKTOP)`.
     let fallback_bg = colorref_to_d2d(COLORREF(unsafe { GetSysColor(COLOR_DESKTOP) }));
 
@@ -283,6 +323,9 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
                     let Ok(rc) = wp.GetMonitorRECT(PCWSTR(mon_id.0)) else {
                         continue;
                     };
+                    if rc.right <= rc.left || rc.bottom <= rc.top {
+                        continue;
+                    }
                     let path_opt = wp.GetWallpaper(PCWSTR(mon_id.0)).ok().and_then(|p| {
                         let guard = CoTaskPwstr(p);
                         guard.to_string_nonempty().map(PathBuf::from).filter(|pb| pb.is_file())
@@ -309,21 +352,46 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
     };
 
     if let Some(mut layout) = com_layout {
-        let any_image = layout.monitors.iter().any(|(_, p)| p.is_some());
-        if !any_image {
-            if let Some(fb) = fallback_wallpaper_path() {
-                for (_, p) in &mut layout.monitors {
+        let default_path = layout
+            .monitors
+            .iter()
+            .find_map(|(_, p)| p.clone())
+            .or_else(fallback_wallpaper_path);
+        if let Some(ref fb) = default_path {
+            for (_, p) in &mut layout.monitors {
+                if p.is_none() {
                     *p = Some(fb.clone());
+                }
+            }
+        }
+        if layout.position != WallpaperPosition::Span {
+            for active_rc in enumerate_active_monitor_rects() {
+                let already_covered = layout.monitors.iter().any(|(rc, _)| {
+                    rc.left == active_rc.left
+                        && rc.top == active_rc.top
+                        && rc.right == active_rc.right
+                        && rc.bottom == active_rc.bottom
+                });
+                if !already_covered {
+                    layout.monitors.push((active_rc, default_path.clone()));
                 }
             }
         }
         return layout;
     }
 
+    let fb = fallback_wallpaper_path();
+    let active_rects = enumerate_active_monitor_rects();
+    let monitors = if active_rects.is_empty() {
+        vec![(virtual_rect, fb)]
+    } else {
+        active_rects.into_iter().map(|rc| (rc, fb.clone())).collect()
+    };
+
     DesktopWallpaperLayout {
         bg_color: fallback_bg,
         position: WallpaperPosition::Fill,
-        monitors: vec![(virtual_rect, fallback_wallpaper_path())],
+        monitors,
     }
 }
 
@@ -516,8 +584,8 @@ mod tests {
     fn test_compute_wallpaper_surface_size() {
         assert_eq!(compute_wallpaper_surface_size(1920, 1080), (1920, 1080));
         assert_eq!(compute_wallpaper_surface_size(2560, 1440), (2560, 1440));
-        assert_eq!(compute_wallpaper_surface_size(3840, 2160), (2560, 1440));
-        assert_eq!(compute_wallpaper_surface_size(5760, 1080), (2560, 480));
+        assert_eq!(compute_wallpaper_surface_size(3840, 2160), (3840, 2160));
+        assert_eq!(compute_wallpaper_surface_size(5760, 1080), (4096, 768));
         assert_eq!(compute_wallpaper_surface_size(0, -10), (1, 1));
     }
 

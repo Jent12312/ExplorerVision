@@ -786,6 +786,8 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                     mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
                     mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
                     mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                    mmi.ptMaxTrackSize.x = mmi.ptMaxTrackSize.x.max(mmi.ptMaxSize.x + 32);
+                    mmi.ptMaxTrackSize.y = mmi.ptMaxTrackSize.y.max(mmi.ptMaxSize.y + 32);
                     mmi.ptMinTrackSize.x = 480;
                     mmi.ptMinTrackSize.y = 340;
                     return LRESULT(0);
@@ -1151,10 +1153,17 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 });
                 sync_caption_overlay_for_hwnd(hwnd);
                 return LRESULT(0);
+            } else if umsg == WM_DPICHANGED {
+                let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
+                with_surface_mut(key, |ctx, surf| {
+                    let _ = surf.refresh_wallpaper(ctx);
+                    let _ = surf.sync_window_geometry_opts(ctx, hwnd, true, true);
+                });
+                sync_caption_overlay_for_hwnd(hwnd);
+                return res;
             } else if umsg == WM_SIZE
                 || umsg == WM_DISPLAYCHANGE
                 || umsg == WM_SHOWWINDOW
-                || umsg == WM_DPICHANGED
             {
                 if umsg == WM_SHOWWINDOW && wparam.0 != 0 && is_glass_mode_active() {
                     let has_surface = THREAD_SURFACES
@@ -1163,8 +1172,8 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                         let _ = PostMessageW(hwnd, sync_msg_id(), WPARAM(0), LPARAM(0));
                     }
                 }
-                let refresh_monitors = umsg == WM_DISPLAYCHANGE || umsg == WM_DPICHANGED;
-                let refresh_z = umsg == WM_SHOWWINDOW;
+                let refresh_monitors = umsg == WM_DISPLAYCHANGE;
+                let refresh_z = umsg == WM_SHOWWINDOW || umsg == WM_DISPLAYCHANGE;
                 with_surface_mut(key, |ctx, surf| {
                     if refresh_monitors {
                         let _ = surf.refresh_wallpaper(ctx);

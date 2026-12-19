@@ -1,0 +1,280 @@
+import { StudioTheme } from "tokens.slint";
+import { StudioButton, StudioInput } from "controls.slint";
+
+export component StudioColorPicker inherits VerticalLayout {
+    in-out property <float> hue: 258.0; // 0..360
+    in-out property <float> sat: 0.63;  // 0..1
+    in-out property <float> val: 0.96;  // 0..1
+    in-out property <string> hex-text: "8B5CF6";
+    in property <color> hue-color: #7c3aed;
+    in property <color> current-color: #8b5cf6;
+    in property <int> rgb-r: 139;
+    in property <int> rgb-g: 92;
+    in property <int> rgb-b: 246;
+
+    callback hsv-changing(float, float, float);
+    callback hsv-committed(float, float, float);
+    callback hex-submitted(string);
+
+    spacing: 10px;
+
+    // 1. 2D Saturation/Value квадрат + Радужная полоса Hue
+    HorizontalLayout {
+        spacing: 10px;
+
+        // 2D SV-квадрат
+        sv-box := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 140px;
+            height: 144px;
+            border-radius: 8px;
+            background: hue-color;
+            border-width: 1px;
+            border-color: StudioTheme.border-strong;
+            clip: true;
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%);
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @linear-gradient(180deg, #00000000 0%, #000000 100%);
+            }
+
+            // Прицел выбранной точки (S, V)
+            Rectangle {
+                x: clamp(sat * parent.width - 7px, -4px, parent.width - 10px);
+                y: clamp((1.0 - val) * parent.height - 7px, -4px, parent.height - 10px);
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: transparent;
+                border-width: 2px;
+                border-color: #ffffff;
+
+                Rectangle {
+                    x: 2px;
+                    y: 2px;
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: current-color;
+                    border-width: 1px;
+                    border-color: #00000088;
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: crosshair;
+                pointer-event(ev) => {
+                    let s = clamp(self.mouse-x / max(1px, parent.width), 0.0, 1.0);
+                    let v = 1.0 - clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0);
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        root.sat = s;
+                        root.val = v;
+                        root.hsv-changing(root.hue, s, v);
+                    } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                        root.sat = s;
+                        root.val = v;
+                        root.hsv-committed(root.hue, s, v);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        let s = clamp(self.mouse-x / max(1px, parent.width), 0.0, 1.0);
+                        let v = 1.0 - clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0);
+                        root.sat = s;
+                        root.val = v;
+                        root.hsv-changing(root.hue, s, v);
+                    }
+                }
+            }
+        }
+
+        // Вертикальная шкала оттенка (Hue)
+        hue-bar := Rectangle {
+            width: 22px;
+            height: 144px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: StudioTheme.border-strong;
+            clip: true;
+            background: @linear-gradient(
+                180deg,
+                #ff0000 0%,
+                #ffff00 16.67%,
+                #00ff00 33.33%,
+                #00ffff 50%,
+                #0000ff 66.67%,
+                #ff00ff 83.33%,
+                #ff0000 100%
+            );
+
+            Rectangle {
+                x: 1px;
+                y: clamp((hue / 360.0) * parent.height - 3px, 1px, parent.height - 7px);
+                width: parent.width - 2px;
+                height: 6px;
+                border-radius: 3px;
+                background: #ffffff;
+                border-width: 1px;
+                border-color: #00000099;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                pointer-event(ev) => {
+                    let h = clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0) * 359.5;
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        root.hue = h;
+                        root.hsv-changing(h, root.sat, root.val);
+                    } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                        root.hue = h;
+                        root.hsv-committed(h, root.sat, root.val);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        let h = clamp(self.mouse-y / max(1px, parent.height), 0.0, 1.0) * 359.5;
+                        root.hue = h;
+                        root.hsv-changing(h, root.sat, root.val);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Свотч + HEX + Задать + RGB телеметрия
+    HorizontalLayout {
+        spacing: 8px;
+
+        Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 7px;
+            background: current-color;
+            border-width: 1px;
+            border-color: StudioTheme.border-strong;
+        }
+
+        StudioInput {
+            prefix-text: "#";
+            text <=> hex-text;
+            monospace: true;
+            width: 102px;
+            accepted(txt) => { root.hex-submitted(txt); }
+        }
+
+        StudioButton {
+            text: "Задать";
+            primary: true;
+            compact: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.hex-submitted(root.hex-text); }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            height: 32px;
+            border-radius: 7px;
+            background: StudioTheme.input-bg;
+            border-width: 1px;
+            border-color: StudioTheme.border-subtle;
+            clip: true;
+
+            Text {
+                text: "RGB " + rgb-r + " / " + rgb-g + " / " + rgb-b;
+                font-family: StudioTheme.font-mono;
+                font-size: 11px;
+                color: StudioTheme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    // 3. Два компактных ряда быстрых оттенков
+    VerticalLayout {
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: center;
+
+            for hex in ["8B5CF6", "6366F1", "A855F7", "EC4899", "EF4444", "F59E0B", "10B981", "06B6D4"] : Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: transparent;
+                border-width: hex-text == hex ? 1.5px : 1px;
+                border-color: hex-text == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+                Rectangle {
+                    x: 3px;
+                    y: 3px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 3px;
+                    background: hex == "8B5CF6" ? #8b5cf6 :
+                                hex == "6366F1" ? #6366f1 :
+                                hex == "A855F7" ? #a855f7 :
+                                hex == "EC4899" ? #ec4899 :
+                                hex == "EF4444" ? #ef4444 :
+                                hex == "F59E0B" ? #f59e0b :
+                                hex == "10B981" ? #10b981 : #06b6d4;
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        hex-text = hex;
+                        root.hex-submitted(hex);
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: center;
+
+            for hex in ["C4B5FD", "818CF8", "F472B6", "FB7185", "FDBA74", "6EE7B7", "38BDF8", "64748B"] : Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 5px;
+                background: transparent;
+                border-width: hex-text == hex ? 1.5px : 1px;
+                border-color: hex-text == hex ? StudioTheme.text-primary : StudioTheme.border-subtle;
+
+                Rectangle {
+                    x: 3px;
+                    y: 3px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 3px;
+                    background: hex == "C4B5FD" ? #c4b5fd :
+                                hex == "818CF8" ? #818cf8 :
+                                hex == "F472B6" ? #f472b6 :
+                                hex == "FB7185" ? #fb7185 :
+                                hex == "FDBA74" ? #fdba74 :
+                                hex == "6EE7B7" ? #6ee7b7 :
+                                hex == "38BDF8" ? #38bdf8 : #64748b;
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        hex-text = hex;
+                        root.hex-submitted(hex);
+                    }
+                }
+            }
+        }
+    }
+}

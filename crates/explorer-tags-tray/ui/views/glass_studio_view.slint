@@ -1,0 +1,624 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import { StudioButton, StudioCard, StudioInput, StudioSwitch, StudioSlider, AiryBadge } from "kit/controls.slint";
+
+export component GlassStudioView inherits ScrollView {
+    in-out property <int> glass-mode: 0; // 0: Выкл, 2: Стекло (DirectComposition)
+    in property <string> glass-backend-badge: "Проверка...";
+    in property <string> glass-backend-detail: "Определение возможностей композитора Windows...";
+    in property <bool> glass-kill-switch-active: false;
+    in-out property <int> glass-blur-radius: 28;
+    in-out property <int> glass-saturation-pct: 135;
+    in-out property <int> glass-corner-radius: 8;
+    in-out property <int> glass-noise-pattern: 0;
+    in-out property <int> glass-noise-intensity-pct: 14;
+    in-out property <bool> glass-highlight-enabled: true;
+    in-out property <int> glass-highlight-opacity-pct: 16;
+    in-out property <int> glass-tint-theme: 0;
+    in-out property <string> glass-tint-hex: "101218";
+    in property <color> glass-tint-preview-color: #101218;
+    in-out property <int> glass-tint-opacity-pct: 48;
+
+    in-out property <bool> glass-taskbar-enabled: true;
+    in-out property <bool> glass-taskbar-per-state: false;
+    in-out property <int> glass-taskbar-animation-ms: 150;
+    in-out property <int> glass-taskbar-state-tab: 0;
+    in property <string> glass-taskbar-preview-hint: "";
+    in-out property <int> glass-tb-blur-radius: 18;
+    in-out property <int> glass-tb-tint-opacity-pct: 22;
+    in-out property <int> glass-tb-noise-intensity-pct: 5;
+    in-out property <int> glass-tb-highlight-opacity-pct: 14;
+
+    property <bool> is-wide: root.width >= 660px;
+    property <bool> is-ultra-wide: root.width >= 760px;
+
+    callback glass-mode-selected(int);
+    callback glass-config-changed();
+    callback glass-tint-theme-switched(int);
+    callback glass-tint-hex-applied(string);
+    callback glass-taskbar-profile-switched(int);
+    callback glass-taskbar-per-state-toggled(bool);
+    callback glass-taskbar-config-changed();
+    callback glass-preset-clicked(int);
+    callback glass-reset-defaults-clicked();
+    callback glass-kill-switch-clicked();
+
+    VerticalLayout {
+        width: max(320px, parent.visible-width);
+        padding-right: 10px;
+        spacing: 12px;
+        alignment: start;
+
+        // 1. Режим фона Проводника и пресеты
+        StudioCard {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "Режим фона Проводника";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        color: StudioTheme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    AiryBadge {
+                        text: glass-backend-badge;
+                        accent-tint: !glass-kill-switch-active;
+                        use-custom-color: glass-kill-switch-active;
+                        custom-color: StudioTheme.danger;
+                    }
+                }
+
+                Text {
+                    text: glass-backend-detail;
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11.5px;
+                    color: StudioTheme.text-muted;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    StudioButton {
+                        horizontal-stretch: 1;
+                        text: "Выкл";
+                        selected: glass-mode != 2;
+                        clicked => {
+                            glass-mode = 0;
+                            glass-mode-selected(0);
+                        }
+                    }
+
+                    StudioButton {
+                        horizontal-stretch: 2;
+                        text: "Стекло (DirectComposition)";
+                        selected: glass-mode == 2;
+                        clicked => {
+                            glass-mode = 2;
+                            glass-mode-selected(2);
+                        }
+                    }
+                }
+
+                if is-ultra-wide : HorizontalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            text: "Пресеты:";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11.5px;
+                            color: StudioTheme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        StudioButton {
+                            text: "Тёмный матовый";
+                            compact: true;
+                            clicked => { glass-preset-clicked(0); }
+                        }
+
+                        StudioButton {
+                            text: "Светлый чистый";
+                            compact: true;
+                            clicked => { glass-preset-clicked(1); }
+                        }
+
+                        StudioButton {
+                            text: "Кристальный";
+                            compact: true;
+                            clicked => { glass-preset-clicked(2); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 6px;
+                        alignment: end;
+
+                        StudioButton {
+                            text: "Сбросить";
+                            compact: true;
+                            clicked => { glass-reset-defaults-clicked(); }
+                        }
+
+                        StudioButton {
+                            text: "Kill-Switch (Ctrl+Alt+Shift+G)";
+                            compact: true;
+                            destructive: true;
+                            clicked => { glass-kill-switch-clicked(); }
+                        }
+                    }
+                }
+
+                if !is-ultra-wide : VerticalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            text: "Пресеты:";
+                            font-family: StudioTheme.font-ui;
+                            font-size: 11.5px;
+                            color: StudioTheme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        StudioButton {
+                            text: "Тёмный матовый";
+                            compact: true;
+                            clicked => { glass-preset-clicked(0); }
+                        }
+
+                        StudioButton {
+                            text: "Светлый чистый";
+                            compact: true;
+                            clicked => { glass-preset-clicked(1); }
+                        }
+
+                        StudioButton {
+                            text: "Кристальный";
+                            compact: true;
+                            clicked => { glass-preset-clicked(2); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        StudioButton {
+                            text: "Сбросить";
+                            compact: true;
+                            clicked => { glass-reset-defaults-clicked(); }
+                        }
+
+                        StudioButton {
+                            text: "Kill-Switch (Ctrl+Alt+Shift+G)";
+                            compact: true;
+                            destructive: true;
+                            clicked => { glass-kill-switch-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Оптика стекла и геометрия (полная ширина, без обрезанных подписей)
+        StudioCard {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+
+                Text {
+                    text: "Оптика стекла и геометрия";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                if is-wide : HorizontalLayout {
+                    spacing: 16px;
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Радиус размытия";
+                        value <=> glass-blur-radius;
+                        minimum: 4;
+                        maximum: 64;
+                        unit: " px";
+                        step: 2;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Насыщенность цветов";
+                        value <=> glass-saturation-pct;
+                        minimum: 80;
+                        maximum: 200;
+                        unit: "%";
+                        step: 5;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+                }
+
+                if !is-wide : VerticalLayout {
+                    spacing: 10px;
+
+                    StudioSlider {
+                        label: "Радиус размытия";
+                        value <=> glass-blur-radius;
+                        minimum: 4;
+                        maximum: 64;
+                        unit: " px";
+                        step: 2;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        label: "Насыщенность цветов";
+                        value <=> glass-saturation-pct;
+                        minimum: 80;
+                        maximum: 200;
+                        unit: "%";
+                        step: 5;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+                }
+
+                if is-wide : HorizontalLayout {
+                    spacing: 16px;
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Скругление углов";
+                        value <=> glass-corner-radius;
+                        minimum: 0;
+                        maximum: 16;
+                        unit: " px";
+                        step: 1;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Интенсивность текстуры";
+                        value <=> glass-noise-intensity-pct;
+                        minimum: 0;
+                        maximum: 35;
+                        unit: "%";
+                        step: 1;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+                }
+
+                if !is-wide : VerticalLayout {
+                    spacing: 10px;
+
+                    StudioSlider {
+                        label: "Скругление углов";
+                        value <=> glass-corner-radius;
+                        minimum: 0;
+                        maximum: 16;
+                        unit: " px";
+                        step: 1;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        label: "Интенсивность текстуры";
+                        value <=> glass-noise-intensity-pct;
+                        minimum: 0;
+                        maximum: 35;
+                        unit: "%";
+                        step: 1;
+                        value-edited(v) => { glass-config-changed(); }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: "Текстура стекла:";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 12px;
+                        color: StudioTheme.text-secondary;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        for n_lbl[n_idx] in ["Мелкий песок", "Крупный мат", "Морозное"] : StudioButton {
+                            horizontal-stretch: 1;
+                            compact: true;
+                            text: n_lbl;
+                            selected: glass-noise-pattern == n_idx;
+                            clicked => {
+                                glass-noise-pattern = n_idx;
+                                glass-config-changed();
+                            }
+                        }
+                    }
+                }
+
+                StudioSwitch {
+                    text: "Верхний блик кромки (1 px)";
+                    checked <=> glass-highlight-enabled;
+                    toggled(val) => { glass-config-changed(); }
+                }
+
+                if glass-highlight-enabled : StudioSlider {
+                    label: "Яркость блика кромки";
+                    value <=> glass-highlight-opacity-pct;
+                    minimum: 0;
+                    maximum: 50;
+                    unit: "%";
+                    step: 2;
+                    value-edited(v) => { glass-config-changed(); }
+                }
+            }
+        }
+
+        // 3. Тонировка по теме Windows
+        StudioCard {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+
+                Text {
+                    text: "Тонировка по теме Windows";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    for tt_lbl[tt_idx] in ["Тёмная тема", "Светлая тема"] : StudioButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: tt_lbl;
+                        selected: glass-tint-theme == tt_idx;
+                        clicked => {
+                            glass-tint-theme = tt_idx;
+                            glass-tint-theme-switched(tt_idx);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 7px;
+                        background: glass-tint-preview-color;
+                        border-width: 1px;
+                        border-color: StudioTheme.border-strong;
+                    }
+
+                    StudioInput {
+                        prefix-text: "#";
+                        text <=> glass-tint-hex;
+                        monospace: true;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        accepted(txt) => { glass-tint-hex-applied(txt); }
+                    }
+
+                    StudioButton {
+                        text: "Применить";
+                        compact: true;
+                        clicked => { glass-tint-hex-applied(glass-tint-hex); }
+                    }
+                }
+
+                StudioSlider {
+                    label: "Плотность тонировки";
+                    value <=> glass-tint-opacity-pct;
+                    minimum: 10;
+                    maximum: 92;
+                    unit: "%";
+                    step: 2;
+                    value-edited(v) => { glass-config-changed(); }
+                }
+
+                Text {
+                    text: "Параметры тонировки хранятся отдельно для тёмного и светлого режима Windows и автоматически применяются на лету.";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11px;
+                    color: StudioTheme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 4. Стекло на панели задач
+        StudioCard {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "Стекло на панели задач";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                StudioSwitch {
+                    text: "Включить стекло на основной и дополнительных панелях задач";
+                    checked <=> glass-taskbar-enabled;
+                    toggled(val) => { glass-taskbar-config-changed(); }
+                }
+
+                StudioSwitch {
+                    text: "Отдельные профили по состоянию (рабочий стол / окна / развёрнутое / Пуск)";
+                    checked <=> glass-taskbar-per-state;
+                    toggled(val) => { glass-taskbar-per-state-toggled(val); }
+                }
+
+                StudioSlider {
+                    label: "Плавность переходов";
+                    value <=> glass-taskbar-animation-ms;
+                    minimum: 0;
+                    maximum: 400;
+                    unit: " мс";
+                    step: 25;
+                    value-edited(v) => { glass-taskbar-config-changed(); }
+                }
+
+                if glass-taskbar-per-state : VerticalLayout {
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        for tb_lbl[tb_idx] in ["Рабочий стол", "Обычные окна", "Развёрнутое", "Пуск / Поиск"] : StudioButton {
+                            horizontal-stretch: 1;
+                            compact: true;
+                            text: tb_lbl;
+                            selected: glass-taskbar-state-tab == tb_idx;
+                            clicked => {
+                                glass-taskbar-state-tab = tb_idx;
+                                glass-taskbar-profile-switched(tb_idx);
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: glass-taskbar-preview-hint;
+                        font-family: StudioTheme.font-ui;
+                        font-size: 11px;
+                        color: StudioTheme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if is-wide : HorizontalLayout {
+                    spacing: 16px;
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Размытие";
+                        value <=> glass-tb-blur-radius;
+                        minimum: 4;
+                        maximum: 48;
+                        unit: " px";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Плотность тонировки";
+                        value <=> glass-tb-tint-opacity-pct;
+                        minimum: 0;
+                        maximum: 95;
+                        unit: "%";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+                }
+
+                if !is-wide : VerticalLayout {
+                    spacing: 10px;
+
+                    StudioSlider {
+                        label: "Размытие";
+                        value <=> glass-tb-blur-radius;
+                        minimum: 4;
+                        maximum: 48;
+                        unit: " px";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        label: "Плотность тонировки";
+                        value <=> glass-tb-tint-opacity-pct;
+                        minimum: 0;
+                        maximum: 95;
+                        unit: "%";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+                }
+
+                if is-wide : HorizontalLayout {
+                    spacing: 16px;
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Текстура шума";
+                        value <=> glass-tb-noise-intensity-pct;
+                        minimum: 0;
+                        maximum: 25;
+                        unit: "%";
+                        step: 1;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        horizontal-stretch: 1;
+                        label: "Яркость блика (1 px)";
+                        value <=> glass-tb-highlight-opacity-pct;
+                        minimum: 0;
+                        maximum: 50;
+                        unit: "%";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+                }
+
+                if !is-wide : VerticalLayout {
+                    spacing: 10px;
+
+                    StudioSlider {
+                        label: "Текстура шума";
+                        value <=> glass-tb-noise-intensity-pct;
+                        minimum: 0;
+                        maximum: 25;
+                        unit: "%";
+                        step: 1;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+
+                    StudioSlider {
+                        label: "Яркость блика (1 px)";
+                        value <=> glass-tb-highlight-opacity-pct;
+                        minimum: 0;
+                        maximum: 50;
+                        unit: "%";
+                        step: 2;
+                        value-edited(v) => { glass-taskbar-config-changed(); }
+                    }
+                }
+            }
+        }
+    }
+}

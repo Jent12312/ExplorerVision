@@ -1,0 +1,1093 @@
+import { ScrollView } from "std-widgets.slint";
+import { StudioTheme } from "kit/tokens.slint";
+import {
+    IconChevronLeft,
+    IconChevronRight,
+    IconClose,
+    IconFile,
+    IconFolder,
+    IconOpenExternal,
+    IconZoom,
+} from "kit/icons.slint";
+import { AiryBadge, StudioButton, StudioCard } from "kit/controls.slint";
+
+export struct ZipEntryItem {
+    name: string,
+    size: string,
+    is_dir: bool,
+}
+
+export struct HighlightSpan {
+    text: string,
+    color: color,
+}
+
+export struct HighlightLine {
+    line_number: int,
+    spans: [HighlightSpan],
+}
+
+export struct DocBlock {
+    kind: int,
+    text: string,
+    prefix: string,
+    indent: int,
+}
+
+export component QuickLookWindow inherits Window {
+    title: "ExplorerVision QuickLook";
+    icon: @image-url("../../../../assets/brand/logo-256.png");
+    no-frame: true;
+    always-on-top: true;
+    preferred-width: 780px;
+    preferred-height: 540px;
+    min-width: 460px;
+    min-height: 340px;
+    background: transparent;
+    default-font-family: "Segoe UI Variable, Segoe UI, sans-serif";
+
+    in-out property <bool> dark-mode: true;
+    in-out property <color> accent-color: #8b5cf6;
+
+    changed dark-mode => { StudioTheme.dark-mode = dark-mode; }
+    changed accent-color => { StudioTheme.accent = accent-color; }
+
+    in property <string> file-name: "Документ";
+    in property <string> file-path: "";
+    in property <string> file-size: "";
+    in property <string> metadata-badge: "";
+    in property <string> file-icon: "";
+    in property <image> file-icon-image;
+    in property <bool> has-file-icon-image: false;
+    in property <image> open-app-icon;
+    in property <bool> has-open-app-icon: false;
+    in property <int> view-mode: 0; // 0: Generic, 1: Image, 2: Code, 3: Zip, 4: Folder, 5: Pdf, 6: Media, 7: Document, 8: NativeHost, 9: WebView
+
+    // Image & PDF
+    in property <image> image-preview;
+    in property <int> image-width: 0;
+    in property <int> image-height: 0;
+    in property <bool> has-transparency: false;
+    in-out property <bool> image-actual-size: false;
+    in property <int> page-index: 0;
+    in property <int> page-count: 0;
+
+    // Code & Text
+    in property <[HighlightLine]> code-lines: [];
+    in property <string> code-language: "";
+    in property <string> code-stats: "";
+
+    // Formatted Document & Dual Mode
+    in property <[DocBlock]> doc-blocks: [];
+    in property <bool> can-toggle-code: false;
+    in property <string> toggle-preview-label: "Превью";
+    in-out property <bool> show-source-code: false;
+    in property <string> loading-message: "Загрузка предпросмотра...";
+
+    // Zip & Folder
+    in property <[ZipEntryItem]> zip-entries: [];
+    in property <string> zip-summary: "";
+
+    // Folder
+    in property <int> folder-items-count: 0;
+    in property <string> folder-total-size: "";
+    in property <string> folder-tag: "";
+    in property <string> folder-details: "";
+
+    // Media
+    in property <string> media-title: "";
+    in property <string> media-info: "";
+
+    // Action button text
+    in property <string> action-button-text: "Открыть файл";
+
+    callback close-clicked();
+    callback open-with-clicked();
+    callback prev-page();
+    callback next-page();
+    callback toggle-code-view(bool);
+
+    public function reset-scroll() {
+        code-scroll.content-y = 0px;
+        doc-scroll.content-y = 0px;
+        zip-scroll.content-y = 0px;
+        pdf-scroll.content-y = 0px;
+        img-scroll.content-y = 0px;
+    }
+
+    public function scroll-wheel(delta-y: length) {
+        if (view-mode == 2) {
+            code-scroll.content-y = clamp(
+                code-scroll.content-y + delta-y,
+                -max(0px, code-scroll.content-height - code-scroll.visible-height),
+                0px
+            );
+        } else if (view-mode == 7) {
+            doc-scroll.content-y = clamp(
+                doc-scroll.content-y + delta-y,
+                -max(0px, doc-scroll.content-height - doc-scroll.visible-height),
+                0px
+            );
+        } else if (view-mode == 3 || view-mode == 4) {
+            zip-scroll.content-y = clamp(
+                zip-scroll.content-y + delta-y,
+                -max(0px, zip-scroll.content-height - zip-scroll.visible-height),
+                0px
+            );
+        } else if (view-mode == 5) {
+            if (!image-actual-size && page-count > 1) {
+                if (delta-y < 0px) {
+                    next-page();
+                } else if (delta-y > 0px) {
+                    prev-page();
+                }
+            } else if (image-actual-size) {
+                pdf-scroll.content-y = clamp(
+                    pdf-scroll.content-y + delta-y,
+                    -max(0px, pdf-scroll.content-height - pdf-scroll.visible-height),
+                    0px
+                );
+            }
+        } else if (view-mode == 1 && image-actual-size) {
+            img-scroll.content-y = clamp(
+                img-scroll.content-y + delta-y,
+                -max(0px, img-scroll.content-height - img-scroll.visible-height),
+                0px
+            );
+        }
+    }
+
+    Rectangle {
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: StudioTheme.border-subtle;
+        background: StudioTheme.window-bg;
+        clip: true;
+
+        // Верхний 1px световой блик стеклянной линзы
+        Rectangle {
+            x: 1px;
+            y: 0px;
+            width: max(0px, parent.width - 2px);
+            height: 1px;
+            background: StudioTheme.edge-specular;
+        }
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // 1. Стеклянная шапка (46px — строго синхронизировано с QL_HEADER_HEIGHT_LOGICAL)
+            Rectangle {
+                height: 46px;
+                background: StudioTheme.sidebar-bg;
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: StudioTheme.border-subtle;
+                }
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+
+                        if has-file-icon-image : Image {
+                            source: file-icon-image;
+                            width: 18px;
+                            height: 18px;
+                            y: (parent.height - 18px) / 2;
+                            image-fit: contain;
+                        }
+
+                        if !has-file-icon-image && view-mode == 4 : IconFolder {
+                            size: 17px;
+                            icon-color: StudioTheme.accent;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        if !has-file-icon-image && view-mode != 4 : IconFile {
+                            size: 17px;
+                            icon-color: StudioTheme.text-secondary;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: file-name;
+                            font-family: StudioTheme.font-ui;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: StudioTheme.text-primary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+
+                        if metadata-badge != "" : AiryBadge {
+                            text: metadata-badge;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        if folder-tag != "" : AiryBadge {
+                            text: folder-tag;
+                            accent-tint: true;
+                            max-width: 200px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        // Переключатель Превью | Код
+                        if can-toggle-code : Rectangle {
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            border-radius: 7px;
+                            background: StudioTheme.input-bg;
+                            border-width: 1px;
+                            border-color: StudioTheme.border-subtle;
+                            clip: true;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+
+                                Rectangle {
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: !show-source-code ? StudioTheme.accent-soft : transparent;
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            if show-source-code {
+                                                show-source-code = false;
+                                                toggle-code-view(false);
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: toggle-preview-label;
+                                            font-family: StudioTheme.font-ui;
+                                            font-size: 11px;
+                                            font-weight: !show-source-code ? 600 : 400;
+                                            color: !show-source-code ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: show-source-code ? StudioTheme.accent-soft : transparent;
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            if !show-source-code {
+                                                show-source-code = true;
+                                                toggle-code-view(true);
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: "Код";
+                                            font-family: StudioTheme.font-ui;
+                                            font-size: 11px;
+                                            font-weight: show-source-code ? 600 : 400;
+                                            color: show-source-code ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Парящий пилл-навигатор страниц
+                        if (view-mode == 5 || view-mode == 2 || view-mode == 9) && page-count > 1 : Rectangle {
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            border-radius: 7px;
+                            background: StudioTheme.input-bg;
+                            border-width: 1px;
+                            border-color: StudioTheme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                padding-right: 4px;
+                                spacing: 4px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: touch-prev-page.has-hover && page-index > 0 ? StudioTheme.hover-bg : transparent;
+
+                                    touch-prev-page := TouchArea {
+                                        enabled: page-index > 0;
+                                        mouse-cursor: page-index > 0 ? pointer : default;
+                                        clicked => { prev-page(); }
+                                    }
+
+                                    IconChevronLeft {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        icon-color: page-index > 0 ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                    }
+                                }
+
+                                Text {
+                                    text: (page-index + 1) + " / " + page-count;
+                                    font-family: StudioTheme.font-mono;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: touch-next-page.has-hover && (page-index + 1) < page-count ? StudioTheme.hover-bg : transparent;
+
+                                    touch-next-page := TouchArea {
+                                        enabled: (page-index + 1) < page-count;
+                                        mouse-cursor: (page-index + 1) < page-count ? pointer : default;
+                                        clicked => { next-page(); }
+                                    }
+
+                                    IconChevronRight {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        icon-color: (page-index + 1) < page-count ? StudioTheme.text-primary : StudioTheme.text-muted;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Переключатель масштаба
+                        if (view-mode == 1 || view-mode == 5) && image-width > 0 : Rectangle {
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            border-radius: 7px;
+                            background: image-actual-size ? StudioTheme.accent-soft : StudioTheme.input-bg;
+                            border-width: 1px;
+                            border-color: image-actual-size ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                            touch-zoom := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { image-actual-size = !image-actual-size; }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 9px;
+                                spacing: 5px;
+                                alignment: center;
+
+                                IconZoom {
+                                    size: 13px;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-color: image-actual-size ? StudioTheme.accent : StudioTheme.text-muted;
+                                }
+
+                                Text {
+                                    text: image-actual-size ? "По окну" : "100%";
+                                    font-family: StudioTheme.font-mono;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Кнопка «Открыть» с иконкой приложения
+                        Rectangle {
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            border-radius: 7px;
+                            background: touch-open.pressed ? StudioTheme.pressed-bg : (touch-open.has-hover ? StudioTheme.hover-bg : StudioTheme.card-elevated);
+                            border-width: 1px;
+                            border-color: touch-open.has-hover ? StudioTheme.accent-border : StudioTheme.border-subtle;
+
+                            touch-open := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { open-with-clicked(); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                alignment: center;
+
+                                if has-open-app-icon : Image {
+                                    source: open-app-icon;
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - 14px) / 2;
+                                    image-fit: contain;
+                                }
+
+                                if !has-open-app-icon : IconOpenExternal {
+                                    size: 13px;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-color: StudioTheme.text-secondary;
+                                }
+
+                                Text {
+                                    text: "Открыть";
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: StudioTheme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            border-radius: 7px;
+                            background: touch-close.pressed ? StudioTheme.danger-soft.darker(0.15) : (touch-close.has-hover ? StudioTheme.danger-soft : transparent);
+                            border-width: 1px;
+                            border-color: touch-close.has-hover ? StudioTheme.danger-border : StudioTheme.border-subtle;
+
+                            touch-close := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { close-clicked(); }
+                            }
+
+                            IconClose {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: touch-close.has-hover ? StudioTheme.danger : StudioTheme.text-muted;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Область отображения контента (Viewport)
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                // 2.1 ИЗОБРАЖЕНИЕ И SVG
+                Rectangle {
+                    visible: view-mode == 1;
+                    width: 100%;
+                    height: 100%;
+                    background: StudioTheme.viewport-bg;
+
+                    if !image-actual-size : Image {
+                        source: image-preview;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: contain;
+                    }
+
+                    img-scroll := ScrollView {
+                        visible: image-actual-size;
+                        width: 100%;
+                        height: 100%;
+                        content-width: max(self.visible-width, image-width * 1px);
+                        content-height: max(self.visible-height, image-height * 1px);
+
+                        Image {
+                            source: image-preview;
+                            width: image-width * 1px;
+                            height: image-height * 1px;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+                // 2.2 КОД И ТЕКСТ С ПОДСВЕТКОЙ
+                VerticalLayout {
+                    visible: view-mode == 2;
+                    width: 100%;
+                    height: 100%;
+                    padding: 0px;
+                    spacing: 0px;
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #0d0d12;
+                        clip: true;
+
+                        code-scroll := ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-height: max(self.visible-height, code-lines.length * 20px + 20px);
+
+                            VerticalLayout {
+                                alignment: start;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                padding-left: 8px;
+                                padding-right: 12px;
+                                spacing: 0px;
+
+                                for line in code-lines : HorizontalLayout {
+                                    height: 20px;
+                                    spacing: 0px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: line.line_number;
+                                        font-family: StudioTheme.font-mono;
+                                        font-size: 12px;
+                                        color: #525264;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        width: 40px;
+                                    }
+
+                                    Rectangle {
+                                        width: 1px;
+                                        background: #22222d;
+                                    }
+
+                                    Rectangle {
+                                        width: 12px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 0px;
+                                        alignment: start;
+
+                                        for span in line.spans : Text {
+                                            text: span.text;
+                                            color: span.color;
+                                            font-family: StudioTheme.font-mono;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 26px;
+                        background: StudioTheme.sidebar-bg;
+
+                        Rectangle {
+                            y: 0px;
+                            width: parent.width;
+                            height: 1px;
+                            background: StudioTheme.border-subtle;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: space-between;
+
+                            Text {
+                                text: code-language;
+                                font-family: StudioTheme.font-mono;
+                                font-size: 11px;
+                                color: StudioTheme.text-muted;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: code-stats;
+                                font-family: StudioTheme.font-mono;
+                                font-size: 11px;
+                                color: StudioTheme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // 2.3 ZIP АРХИВ И 2.4 ПАПКА
+                VerticalLayout {
+                    visible: view-mode == 3 || view-mode == 4;
+                    width: 100%;
+                    height: 100%;
+                    padding: 12px;
+                    spacing: 8px;
+
+                    StudioCard {
+                        height: 32px;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: start;
+
+                            Text {
+                                text: zip-summary;
+                                font-family: StudioTheme.font-ui;
+                                font-size: 12px;
+                                color: StudioTheme.text-secondary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    StudioCard {
+                        vertical-stretch: 1;
+
+                        zip-scroll := ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-height: max(self.visible-height, zip-entries.length * 28px + 12px);
+
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 6px;
+                                spacing: 2px;
+
+                                for entry in zip-entries : Rectangle {
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    background: touch-entry.has-hover ? StudioTheme.hover-bg : transparent;
+
+                                    touch-entry := TouchArea {}
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+
+                                            if entry.is_dir : IconFolder {
+                                                size: 14px;
+                                                icon-color: StudioTheme.accent;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+
+                                            if !entry.is_dir : IconFile {
+                                                size: 14px;
+                                                icon-color: StudioTheme.text-muted;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+
+                                            Text {
+                                                text: entry.name;
+                                                font-family: StudioTheme.font-mono;
+                                                font-size: 12px;
+                                                color: StudioTheme.text-primary;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: entry.size;
+                                            font-family: StudioTheme.font-mono;
+                                            font-size: 11px;
+                                            color: StudioTheme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2.5 PDF ДОКУМЕНТЫ
+                Rectangle {
+                    visible: view-mode == 5;
+                    width: 100%;
+                    height: 100%;
+                    background: StudioTheme.viewport-bg;
+
+                    if !image-actual-size : Image {
+                        source: image-preview;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: contain;
+                    }
+
+                    pdf-scroll := ScrollView {
+                        visible: image-actual-size;
+                        width: 100%;
+                        height: 100%;
+                        content-width: max(self.visible-width, image-width * 1px);
+                        content-height: max(self.visible-height, image-height * 1px);
+
+                        Image {
+                            source: image-preview;
+                            width: image-width * 1px;
+                            height: image-height * 1px;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+                // 2.7 ФОРМАТИРОВАННЫЙ ДОКУМЕНТ (Markdown / Office fallback)
+                Rectangle {
+                    visible: view-mode == 7;
+                    width: 100%;
+                    height: 100%;
+                    background: StudioTheme.viewport-bg;
+                    clip: true;
+
+                    doc-scroll := ScrollView {
+                        width: 100%;
+                        height: 100%;
+
+                        VerticalLayout {
+                            width: doc-scroll.visible-width;
+                            alignment: start;
+                            padding: 22px;
+                            spacing: 8px;
+
+                            for block in doc-blocks : VerticalLayout {
+                                spacing: 4px;
+
+                                if block.kind == 1 : VerticalLayout {
+                                    spacing: 4px;
+                                    padding-top: 4px;
+
+                                    Text {
+                                        text: block.text;
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 20px;
+                                        font-weight: 700;
+                                        color: StudioTheme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: StudioTheme.border-subtle;
+                                    }
+                                }
+
+                                if block.kind == 2 : Text {
+                                    text: block.text;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    wrap: word-wrap;
+                                }
+
+                                if block.kind == 3 : Text {
+                                    text: block.text;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    wrap: word-wrap;
+                                }
+
+                                if block.kind == 0 : Text {
+                                    text: block.text;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 13px;
+                                    color: StudioTheme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+
+                                if block.kind == 4 : HorizontalLayout {
+                                    padding-left: block.indent * 16px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: block.prefix;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: StudioTheme.accent;
+                                        width: 18px;
+                                        horizontal-alignment: right;
+                                    }
+
+                                    Text {
+                                        text: block.text;
+                                        font-family: StudioTheme.font-ui;
+                                        font-size: 13px;
+                                        color: StudioTheme.text-secondary;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                if block.kind == 5 : Rectangle {
+                                    background: StudioTheme.card-bg;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        padding: 8px;
+
+                                        Rectangle {
+                                            width: 3px;
+                                            border-radius: 2px;
+                                            background: StudioTheme.accent;
+                                        }
+
+                                        Text {
+                                            text: block.text;
+                                            font-family: StudioTheme.font-ui;
+                                            font-size: 13px;
+                                            font-italic: true;
+                                            color: StudioTheme.text-muted;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+
+                                if block.kind == 6 : Rectangle {
+                                    background: StudioTheme.input-bg;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    HorizontalLayout {
+                                        padding: 10px;
+
+                                        Text {
+                                            text: block.text;
+                                            font-family: StudioTheme.font-mono;
+                                            font-size: 12px;
+                                            color: StudioTheme.text-primary;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+
+                                if block.kind == 7 : Rectangle {
+                                    height: 1px;
+                                    background: StudioTheme.border-subtle;
+                                }
+
+                                if block.kind == 8 : Rectangle {
+                                    background: StudioTheme.card-bg;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+
+                                        Text {
+                                            text: block.text;
+                                            font-family: StudioTheme.font-mono;
+                                            font-size: 12px;
+                                            color: StudioTheme.text-primary;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 24px;
+                                background: transparent;
+                            }
+                        }
+                    }
+                }
+
+                // 2.8 NATIVE PREVIEW HOST & 2.9 EMBEDDED WEBVIEW2 HOST
+                if view-mode == 8 || view-mode == 9 : Rectangle {
+                    background: StudioTheme.viewport-bg;
+
+                    Text {
+                        text: loading-message;
+                        font-family: StudioTheme.font-ui;
+                        font-size: 13px;
+                        color: StudioTheme.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // 2.6 МЕДИА
+                if view-mode == 6 : VerticalLayout {
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        StudioCard {
+                            width: 390px;
+                            elevated: true;
+
+                            VerticalLayout {
+                                padding: 26px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 64px;
+                                    height: 64px;
+                                    border-radius: 14px;
+                                    background: StudioTheme.input-bg;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    if has-file-icon-image : Image {
+                                        source: file-icon-image;
+                                        width: 40px;
+                                        height: 40px;
+                                        x: (parent.width - 40px) / 2;
+                                        y: (parent.height - 40px) / 2;
+                                        image-fit: contain;
+                                    }
+
+                                    if !has-file-icon-image : IconFile {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        size: 28px;
+                                        icon-color: StudioTheme.accent;
+                                    }
+                                }
+
+                                Text {
+                                    text: file-name;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: media-info;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 12px;
+                                    color: StudioTheme.text-muted;
+                                    horizontal-alignment: center;
+                                }
+
+                                StudioButton {
+                                    text: "Воспроизвести в системе";
+                                    primary: true;
+                                    clicked => { open-with-clicked(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2.0 ОБЩИЙ ФАЙЛ (GENERIC)
+                if view-mode == 0 : VerticalLayout {
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        StudioCard {
+                            width: 390px;
+                            elevated: true;
+
+                            VerticalLayout {
+                                padding: 26px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 64px;
+                                    height: 64px;
+                                    border-radius: 14px;
+                                    background: StudioTheme.input-bg;
+                                    border-width: 1px;
+                                    border-color: StudioTheme.border-subtle;
+
+                                    if has-file-icon-image : Image {
+                                        source: file-icon-image;
+                                        width: 40px;
+                                        height: 40px;
+                                        x: (parent.width - 40px) / 2;
+                                        y: (parent.height - 40px) / 2;
+                                        image-fit: contain;
+                                    }
+
+                                    if !has-file-icon-image : IconFile {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        size: 28px;
+                                        icon-color: StudioTheme.accent;
+                                    }
+                                }
+
+                                Text {
+                                    text: file-name;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    color: StudioTheme.text-primary;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: folder-details;
+                                    font-family: StudioTheme.font-ui;
+                                    font-size: 12px;
+                                    color: StudioTheme.text-muted;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                StudioButton {
+                                    text: root.action-button-text != "" ? root.action-button-text : "Открыть файл";
+                                    primary: true;
+                                    clicked => { open-with-clicked(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
