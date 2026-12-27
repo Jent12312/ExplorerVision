@@ -16,12 +16,14 @@ pub use caption_overlay::{
 };
 pub use config::{
     ExplorerBackdropMode, ExplorerGlassAreas, GlassConfig, HighlightEdge, NoisePattern,
-    SurfaceStyle, TaskbarGlassConfig, TaskbarStateProfile, TaskbarVisualState, TintSpec,
+    ShellSurfacesConfig, SurfaceStyle, TaskbarGlassConfig, TaskbarStateProfile, TaskbarVisualState,
+    TintSpec,
 };
 pub use geometry::{
     build_exclude_list, clamp_roi_clip, collect_above_visible_hwnds, compute_backdrop_offset,
-    compute_below_window_signature, compute_local_frame_rgn_rect, effective_corner_radius_px,
-    is_thread_per_monitor_v2, noise_surface_bucket, DpiContextGuard,
+    compute_below_window_signature, compute_below_window_signature_for_rect,
+    compute_local_frame_rgn_rect, effective_corner_radius_px, is_thread_per_monitor_v2,
+    noise_surface_bucket, rects_intersect, DpiContextGuard,
 };
 pub use graphics::{is_device_lost, GlassError, GlassGraphicsContext};
 pub use noise::{generate_blue_noise_tile, NoiseTile};

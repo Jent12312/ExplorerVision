@@ -6,6 +6,7 @@ members = [
     "crates/explorer-tags-tray",
     "crates/explorer-glass-dwm",
     "crates/explorer-glass-core",
+    "crates/explorer-glass-uwp",
     "crates/explorer-glass-sandbox",
 ]
 resolver = "2"

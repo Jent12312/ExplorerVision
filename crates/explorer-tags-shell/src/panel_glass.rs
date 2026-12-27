@@ -231,6 +231,10 @@ pub unsafe fn draw_glass_input_border(
     });
 }
 
+extern "C" {
+    fn et_fill_u32_rect(dst: *mut u32, stride_px: usize, w: i32, h: i32, bgra: u32);
+}
+
 pub unsafe fn draw_glass_divider(hdc: HDC, rc: RECT, vertical: bool, is_dark: bool) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
@@ -242,7 +246,7 @@ pub unsafe fn draw_glass_divider(hdc: HDC, rc: RECT, vertical: bool, is_dark: bo
     } else {
         (0u8, 0u8, 0u8, 26u8)
     };
-    let px = premul_bgra(r, g, b, a);
+    let px = u32::from_le_bytes(premul_bgra(r, g, b, a));
     let line_rc = if vertical {
         RECT {
             left: rc.right - 1,
@@ -261,13 +265,8 @@ pub unsafe fn draw_glass_divider(hdc: HDC, rc: RECT, vertical: bool, is_dark: bo
     let lw = (line_rc.right - line_rc.left).max(1);
     let lh = (line_rc.bottom - line_rc.top).max(1);
     blend_dib_rect(hdc, line_rc, lw, lh, |buf, stride| {
-        for y in 0..lh {
-            let row = (y as usize) * stride;
-            for x in 0..lw {
-                let off = row + (x as usize) * 4;
-                buf[off..off + 4].copy_from_slice(&px);
-            }
-        }
+        // SAFETY: `buf` is a 4-byte-aligned DIB section covering `stride * lh` bytes.
+        et_fill_u32_rect(buf.as_mut_ptr() as *mut u32, stride / 4, lw, lh, px);
     });
 }
 
@@ -275,15 +274,10 @@ pub unsafe fn draw_glass_hover_fill(hdc: HDC, rc: RECT, pressed: bool, is_dark: 
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
     let fill = panel_hover_rgba(pressed, is_dark);
-    let px = premul_bgra(fill.0, fill.1, fill.2, fill.3);
+    let px = u32::from_le_bytes(premul_bgra(fill.0, fill.1, fill.2, fill.3));
     blend_dib_rect(hdc, rc, w, h, |buf, stride| {
-        for y in 0..h {
-            let row = (y as usize) * stride;
-            for x in 0..w {
-                let off = row + (x as usize) * 4;
-                buf[off..off + 4].copy_from_slice(&px);
-            }
-        }
+        // SAFETY: `buf` is a 4-byte-aligned DIB section covering `stride * h` bytes.
+        et_fill_u32_rect(buf.as_mut_ptr() as *mut u32, stride / 4, w, h, px);
     });
 }
 

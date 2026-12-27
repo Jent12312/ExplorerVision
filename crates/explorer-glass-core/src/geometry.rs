@@ -88,6 +88,21 @@ pub fn build_exclude_list(self_hwnd: isize, above_hwnds: &[isize]) -> Vec<isize>
     out
 }
 
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    if slice.len() != bytes.len() {
+        return false;
+    }
+    slice
+        .iter()
+        .zip(bytes.iter())
+        .all(|(&w, &b)| w == b as u16)
+}
+
+pub fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
 fn is_ignored_z_class(hwnd: HWND) -> bool {
     let mut cls = [0u16; 64];
     // SAFETY: Reading Win32 class name into a stack buffer for a live HWND.
@@ -95,17 +110,28 @@ fn is_ignored_z_class(hwnd: HWND) -> bool {
     if len <= 0 {
         return false;
     }
-    let name = String::from_utf16_lossy(&cls[..len as usize]);
-    matches!(
-        name.as_str(),
-        "Progman" | "WorkerW" | "tooltips_class32" | "MSCTFIME UI" | "IME"
-    )
+    let slice = &cls[..len as usize];
+    utf16_eq_ascii(slice, "Progman")
+        || utf16_eq_ascii(slice, "WorkerW")
+        || utf16_eq_ascii(slice, "tooltips_class32")
+        || utf16_eq_ascii(slice, "MSCTFIME UI")
+        || utf16_eq_ascii(slice, "IME")
 }
 
-fn is_window_render_eligible(hwnd: HWND) -> Option<RECT> {
+fn is_window_render_eligible(hwnd: HWND, filter_rect: Option<RECT>) -> Option<RECT> {
     // SAFETY: Querying Win32 validity, visibility, iconic state, cloaked state, and rect for `hwnd`.
     unsafe {
         if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+        // Most windows never reach a thin taskbar. Reject them before querying
+        // the compositor and window class on every movement update.
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err()
+            || rc.right <= rc.left
+            || rc.bottom <= rc.top
+            || filter_rect.is_some_and(|filter| !rects_intersect(rc, filter))
         {
             return None;
         }
@@ -120,10 +146,6 @@ fn is_window_render_eligible(hwnd: HWND) -> Option<RECT> {
             return None;
         }
         if is_ignored_z_class(hwnd) {
-            return None;
-        }
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
             return None;
         }
         Some(rc)
@@ -146,7 +168,7 @@ pub fn collect_above_visible_hwnds(target: HWND) -> Vec<HWND> {
         }
         cur = prev_hwnd;
 
-        if is_window_render_eligible(prev_hwnd).is_some() {
+        if is_window_render_eligible(prev_hwnd, None).is_some() {
             above.push(prev_hwnd);
         }
     }
@@ -161,6 +183,24 @@ pub fn compute_below_window_signature(target: HWND) -> u64 {
 }
 
 pub fn compute_below_window_signature_excluding(target: HWND, skip_hwnd: HWND) -> u64 {
+    compute_below_window_signature_internal(target, skip_hwnd, None)
+}
+
+/// Computes an FNV-1a signature of visible non-desktop windows below `target` that intersect
+/// `target_rect`, avoiding `#164` churn from windows on another monitor or outside the glass area.
+pub fn compute_below_window_signature_for_rect(
+    target: HWND,
+    skip_hwnd: HWND,
+    target_rect: RECT,
+) -> u64 {
+    compute_below_window_signature_internal(target, skip_hwnd, Some(target_rect))
+}
+
+fn compute_below_window_signature_internal(
+    target: HWND,
+    skip_hwnd: HWND,
+    filter_rect: Option<RECT>,
+) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -187,7 +227,7 @@ pub fn compute_below_window_signature_excluding(target: HWND, skip_hwnd: HWND) -
         if !skip_hwnd.0.is_null() && next_hwnd == skip_hwnd {
             continue;
         }
-        if let Some(rc) = is_window_render_eligible(next_hwnd) {
+        if let Some(rc) = is_window_render_eligible(next_hwnd, filter_rect) {
             fold(next_hwnd.0 as usize as u64);
             fold(rc.left as i64 as u64);
             fold(rc.top as i64 as u64);
@@ -327,5 +367,30 @@ mod tests {
         assert_eq!(local.top, 0);
         assert_eq!(local.right, 807);
         assert_eq!(local.bottom, 500);
+    }
+
+    #[test]
+    fn test_rects_intersect_dual_monitor() {
+        let mon_left = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let mon_right = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let spanning = RECT {
+            left: -200,
+            top: 100,
+            right: 400,
+            bottom: 700,
+        };
+        assert!(!rects_intersect(mon_left, mon_right));
+        assert!(rects_intersect(mon_left, spanning));
+        assert!(rects_intersect(mon_right, spanning));
     }
 }

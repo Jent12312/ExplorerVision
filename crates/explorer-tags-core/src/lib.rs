@@ -38,9 +38,12 @@ pub use icon_tint::{
     CustomIconStyle,
 };
 pub use glass_ipc::{
-    glass_config_path, load_glass_config, publish_glass_state, read_glass_shm_snapshot,
-    save_glass_config, wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GLASS_EVENT_NAME,
-    GLASS_SHM_NAME,
+    get_uwp_shm_handles, glass_config_path, load_glass_config, publish_glass_state,
+    publish_uwp_backdrops, publish_uwp_glass_state, read_glass_shm_snapshot, read_uwp_surface_reports,
+    save_glass_config, wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GlassUwpInitParams,
+    GlassUwpSharedConfig, GlassUwpSurfaceReport, GLASS_EVENT_NAME, GLASS_SHM_NAME, GLASS_UWP_CONFIG_HEADER_BYTES,
+    GLASS_UWP_SHM_MAGIC, GLASS_UWP_SHM_NAME, GLASS_UWP_SHM_TOTAL_BYTES, GLASS_UWP_SHM_VERSION,
+    GLASS_UWP_TARGET_SEARCH, GLASS_UWP_TARGET_START,
 };
 pub use ipc_broker::{
     send_broker_request, start_broker_server, BrokerRequest, BrokerResponse, ExplorerFxSnapshot,

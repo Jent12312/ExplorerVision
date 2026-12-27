@@ -185,6 +185,24 @@ impl TaskbarGlassConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShellSurfacesConfig {
+    pub tray_overflow: bool,
+    pub start_menu: bool,
+    pub search: bool,
+}
+
+impl Default for ShellSurfacesConfig {
+    fn default() -> Self {
+        Self {
+            tray_overflow: true,
+            start_menu: true,
+            search: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GlassConfig {
@@ -200,6 +218,7 @@ pub struct GlassConfig {
     pub light_tint: TintSpec,
     pub explorer_areas: ExplorerGlassAreas,
     pub taskbar: TaskbarGlassConfig,
+    pub shell_surfaces: ShellSurfacesConfig,
     pub apply_to_tray_window: bool,
 }
 
@@ -228,6 +247,7 @@ impl Default for GlassConfig {
             },
             explorer_areas: ExplorerGlassAreas::default(),
             taskbar: TaskbarGlassConfig::default(),
+            shell_surfaces: ShellSurfacesConfig::default(),
             apply_to_tray_window: false,
         }
     }
@@ -248,8 +268,15 @@ impl GlassConfig {
             light_tint: self.light_tint.clamped(),
             explorer_areas: self.explorer_areas,
             taskbar: self.taskbar.clamped(),
+            shell_surfaces: self.shell_surfaces,
             apply_to_tray_window: self.apply_to_tray_window,
         }
+    }
+
+    pub fn shell_flyout_surface_style(&self, is_dark: bool, corner_radius: f32) -> SurfaceStyle {
+        let mut style = self.surface_style_for_theme(is_dark);
+        style.corner_radius = corner_radius.clamp(0.0, 24.0);
+        style
     }
 
     pub fn surface_style_for_theme(&self, is_dark: bool) -> SurfaceStyle {
@@ -355,12 +382,14 @@ mod tests {
 
     #[test]
     fn test_config_roundtrip_and_clamp() {
-        let mut cfg = GlassConfig::default();
-        cfg.mode = ExplorerBackdropMode::Glass;
-        cfg.blur_radius = 120.0;
-        cfg.noise_intensity = 0.9;
-        cfg.saturation = -1.0;
-        cfg.highlight_opacity = 0.8;
+        let mut cfg = GlassConfig {
+            mode: ExplorerBackdropMode::Glass,
+            blur_radius: 120.0,
+            noise_intensity: 0.9,
+            saturation: -1.0,
+            highlight_opacity: 0.8,
+            ..Default::default()
+        };
         cfg.dark_tint.opacity = 2.0;
 
         let clamped = cfg.clamped();
@@ -429,5 +458,25 @@ mod tests {
         let no_hl = cfg.taskbar_surface_style(TaskbarVisualState::Normal, true, HighlightEdge::Left);
         assert_eq!(no_hl.highlight_edge, HighlightEdge::None);
         assert_eq!(no_hl.highlight_opacity, 0.0);
+    }
+
+    #[test]
+    fn test_shell_surfaces_compat_and_flyout_style() {
+        let legacy = r#"{"mode":"glass","blur_radius":30.0}"#;
+        let decoded: GlassConfig = serde_json::from_str(legacy).expect("decode legacy");
+        assert!(decoded.shell_surfaces.tray_overflow);
+        assert!(decoded.shell_surfaces.start_menu);
+        assert!(decoded.shell_surfaces.search);
+
+        let mut cfg = decoded.clone();
+        cfg.shell_surfaces.search = false;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: GlassConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.shell_surfaces, cfg.shell_surfaces);
+
+        let flyout = cfg.shell_flyout_surface_style(true, 10.0);
+        assert_eq!(flyout.corner_radius, 10.0);
+        assert_eq!(flyout.blur_radius, cfg.blur_radius);
+        assert!(flyout.is_dark);
     }
 }

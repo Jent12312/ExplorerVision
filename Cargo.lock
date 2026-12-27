@@ -1259,8 +1259,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "explorer-glass-uwp"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "explorer-tags-core"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "explorer-glass-core",
  "explorer-glass-dwm",
@@ -1276,8 +1283,9 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-shell"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
+ "cc",
  "explorer-glass-core",
  "explorer-glass-dwm",
  "explorer-tags-core",
@@ -1293,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-tray"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "cfb",
  "csv",
@@ -1317,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-ui"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "explorer-tags-core",
  "image",

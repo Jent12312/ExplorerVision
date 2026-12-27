@@ -60,7 +60,7 @@ pub unsafe fn install_iat_hook(
     while (*desc).Name != 0 {
         let dll_name_ptr = (base + (*desc).Name as usize) as *const i8;
         if let Ok(dll_name) = CStr::from_ptr(dll_name_ptr).to_str() {
-            if dll_name.eq_ignore_ascii_case(import_dll) {
+            if import_dll.is_empty() || dll_name.eq_ignore_ascii_case(import_dll) {
                 let orig_thunk_rva = (*desc).Anonymous.OriginalFirstThunk;
                 let first_thunk_rva = (*desc).FirstThunk;
                 if orig_thunk_rva != 0 && first_thunk_rva != 0 {

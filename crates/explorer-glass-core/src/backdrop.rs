@@ -13,7 +13,8 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DwmUpdateThumbnailProperties, DWMWA_EXCLUDED_FROM_PEEK,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN,
@@ -22,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::geometry::{
     build_exclude_list, clamp_roi_clip, collect_above_visible_hwnds, compute_backdrop_offset,
-    compute_below_window_signature_excluding,
+    compute_below_window_signature_for_rect,
 };
 use crate::graphics::{GlassError, GlassGraphicsContext};
 
@@ -37,6 +38,8 @@ pub trait BackdropProvider {
         backdrop_hwnd: HWND,
         target_hwnd: HWND,
     ) -> Result<(), GlassError>;
+    /// Synchronizes geometry, wallpaper, desktop icons, and Z-order excludes.
+    /// Returns `Ok(true)` when any DComp state changed and requires `ctx.commit()`.
     fn sync_geometry(
         &mut self,
         ctx: &GlassGraphicsContext,
@@ -45,7 +48,7 @@ pub trait BackdropProvider {
         client_size: (u32, u32),
         refresh_z_order: bool,
         refresh_monitors: bool,
-    ) -> Result<(), GlassError>;
+    ) -> Result<bool, GlassError>;
     fn apply_effects(
         &mut self,
         ctx: Option<&GlassGraphicsContext>,
@@ -323,6 +326,39 @@ fn query_window_rect_or_vscreen(hwnd: HWND, fallback: RECT) -> RECT {
     }
 }
 
+fn query_desktop_icons_rect(desk_src: HWND, fallback: RECT) -> RECT {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    let mut desk_rc = query_window_rect_or_vscreen(desk_src, fallback);
+    // SAFETY: Checking child `SHELLDLL_DefView` -> `SysListView32` physical bounds under PMv2
+    // so dual-monitor icon layouts (including negative coordinates) align 1:1 with the virtual desktop.
+    unsafe {
+        if let Ok(def_view) = FindWindowExW(desk_src, None, w!("SHELLDLL_DefView"), None) {
+            if !def_view.0.is_null() {
+                if let Ok(list_view) = FindWindowExW(def_view, None, w!("SysListView32"), None) {
+                    if !list_view.0.is_null() && IsWindow(list_view).as_bool() {
+                        let mut lv_rc = RECT::default();
+                        if GetWindowRect(list_view, &mut lv_rc).is_ok()
+                            && lv_rc.right > lv_rc.left
+                            && lv_rc.bottom > lv_rc.top
+                        {
+                            let lv_w = (lv_rc.right - lv_rc.left) as i64;
+                            let lv_h = (lv_rc.bottom - lv_rc.top) as i64;
+                            let d_w = (desk_rc.right - desk_rc.left) as i64;
+                            let d_h = (desk_rc.bottom - desk_rc.top) as i64;
+                            if lv_w * lv_h >= d_w * d_h {
+                                desk_rc = lv_rc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    desk_rc
+}
+
+type LayerClipKey = ((i32, i32), (u32, u32), (i32, i32, i32, i32), i32);
+
 pub struct Win10SharedVisualBackdrop {
     update_flags: u32,
     use_unit_scale: bool,
@@ -330,21 +366,20 @@ pub struct Win10SharedVisualBackdrop {
     target_hwnd: Option<HWND>,
     api: Option<DwmSharedVisualApi>,
     container: Option<IDCompositionVisual2>,
+    composite_layer: Option<IDCompositionVisual2>,
+    composite_effects: Option<EffectChain>,
 
     wallpaper_wrapper: Option<IDCompositionVisual2>,
     wallpaper_visual: Option<IDCompositionVisual2>,
     wallpaper_scale: Option<IDCompositionScaleTransform>,
-    wallpaper_effects: Option<EffectChain>,
 
     desktop_visual: Option<IDCompositionVisual2>,
     desktop_thumb: isize,
     desktop_hwnd: Option<HWND>,
     desktop_rect: Option<RECT>,
-    desktop_effects: Option<EffectChain>,
 
     shared_visual: Option<IDCompositionVisual2>,
     thumb: isize,
-    shared_effects: Option<EffectChain>,
 
     cached_vscreen: Option<(i32, i32, i32, i32)>,
     last_blur_radius: f32,
@@ -353,6 +388,7 @@ pub struct Win10SharedVisualBackdrop {
     last_virtual_rect: Option<RECT>,
     last_excludes: Vec<isize>,
     last_below_signature: u64,
+    last_clip_key: Option<LayerClipKey>,
     wallpaper_rect: Option<RECT>,
     wallpaper_has_image: bool,
 }
@@ -366,18 +402,17 @@ impl Win10SharedVisualBackdrop {
             target_hwnd: None,
             api: None,
             container: None,
+            composite_layer: None,
+            composite_effects: None,
             wallpaper_wrapper: None,
             wallpaper_visual: None,
             wallpaper_scale: None,
-            wallpaper_effects: None,
             desktop_visual: None,
             desktop_thumb: 0,
             desktop_hwnd: None,
             desktop_rect: None,
-            desktop_effects: None,
             shared_visual: None,
             thumb: 0,
-            shared_effects: None,
             cached_vscreen: None,
             last_blur_radius: 28.0,
             last_client_origin: (0, 0),
@@ -385,6 +420,7 @@ impl Win10SharedVisualBackdrop {
             last_virtual_rect: None,
             last_excludes: Vec::new(),
             last_below_signature: 0,
+            last_clip_key: None,
             wallpaper_rect: None,
             wallpaper_has_image: false,
         }
@@ -418,9 +454,117 @@ impl Win10SharedVisualBackdrop {
         Ok(())
     }
 
-    fn update_all_layer_clips(&self, vscreen: (i32, i32, i32, i32)) -> Result<(), GlassError> {
+    fn rebind_desktop_icons_visual(
+        &mut self,
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        virtual_rect: RECT,
+    ) -> bool {
+        let Some(api) = self.api else {
+            return false;
+        };
+        let Some(composite_layer) = &self.composite_layer else {
+            return false;
+        };
+        let Some(wp_wrapper) = &self.wallpaper_wrapper else {
+            return false;
+        };
+
+        let next_src = find_desktop_shell_hwnd();
+        if next_src == self.desktop_hwnd && self.desktop_thumb != 0 {
+            if let Some(desk_src) = next_src {
+                let new_rc = query_desktop_icons_rect(desk_src, virtual_rect);
+                if self.desktop_rect != Some(new_rc) {
+                    self.desktop_rect = Some(new_rc);
+                    let props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+                        rcDestination: RECT {
+                            left: 0,
+                            top: 0,
+                            right: (new_rc.right - new_rc.left).max(1),
+                            bottom: (new_rc.bottom - new_rc.top).max(1),
+                        },
+                        fSourceClientAreaOnly: BOOL(0),
+                        ..Default::default()
+                    };
+                    // SAFETY: Updating `#147` desktop thumbnail destination dimensions on monitor change.
+                    unsafe {
+                        let _ = DwmUpdateThumbnailProperties(self.desktop_thumb, &props);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Remove previous desktop visual/thumbnail if Progman <-> WorkerW switched or was missing.
+        if let Some(old_vis) = self.desktop_visual.take() {
+            // SAFETY: Removing stale `#147` visual from `composite_layer`.
+            unsafe {
+                let _ = composite_layer.RemoveVisual(&old_vis);
+            }
+        }
+        if self.desktop_thumb != 0 {
+            api.unregister_thumbnail(self.desktop_thumb);
+            self.desktop_thumb = 0;
+        }
+        self.desktop_hwnd = None;
+        self.desktop_rect = None;
+
+        let Some(desk_src) = next_src else {
+            return true;
+        };
+        let desk_rc = query_desktop_icons_rect(desk_src, virtual_rect);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE
+                | DWM_TNP_RECTDESTINATION
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT {
+                left: 0,
+                top: 0,
+                right: (desk_rc.right - desk_rc.left).max(1),
+                bottom: (desk_rc.bottom - desk_rc.top).max(1),
+            },
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: BOOL(0),
+            ..Default::default()
+        };
+        let created_147 = [2u32, 0u32, 1u32].into_iter().find_map(|flags| {
+            api.create_single_thumbnail_visual(hwnd, desk_src, flags, &props, ctx.desktop_device())
+                .ok()
+        });
+        if let Some((desk_vis, d_thumb)) = created_147 {
+            // SAFETY: Adding `#147` desktop thumbnail visual inside `composite_layer` right above `wallpaper_wrapper`.
+            let add_ok = unsafe { composite_layer.AddVisual(&desk_vis, true, wp_wrapper) };
+            if add_ok.is_ok() {
+                self.desktop_visual = Some(desk_vis);
+                self.desktop_thumb = d_thumb;
+                self.desktop_hwnd = Some(desk_src);
+                self.desktop_rect = Some(desk_rc);
+                self.last_clip_key = None;
+            } else {
+                api.unregister_thumbnail(d_thumb);
+            }
+        }
+        true
+    }
+
+    fn update_all_layer_clips(&mut self, vscreen: (i32, i32, i32, i32)) -> Result<bool, GlassError> {
+        let blur_tenths = (self.last_blur_radius * 10.0).round() as i32;
+        let clip_key = (
+            self.last_client_origin,
+            self.last_client_size,
+            vscreen,
+            blur_tenths,
+        );
+        if self.last_clip_key == Some(clip_key) {
+            return Ok(false);
+        }
+
         let Some(container) = &self.container else {
-            return Ok(());
+            return Ok(false);
         };
         let cw = self.last_client_size.0.max(1) as f32;
         let ch = self.last_client_size.1.max(1) as f32;
@@ -464,7 +608,8 @@ impl Win10SharedVisualBackdrop {
                 self.last_blur_radius,
             )?;
         }
-        Ok(())
+        self.last_clip_key = Some(clip_key);
+        Ok(true)
     }
 }
 
@@ -508,14 +653,7 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             .create_shared_visual(hwnd, ctx.desktop_device())
             .map_err(|hr| GlassError::Dwm(format!("ordinal #163 failed: {}", format_hr(hr))))?;
 
-        let wallpaper_effects = match EffectChain::new(ctx) {
-            Ok(e) => e,
-            Err(err) => {
-                api.unregister_thumbnail(thumb);
-                return Err(err);
-            }
-        };
-        let shared_effects = match EffectChain::new(ctx) {
+        let composite_effects = match EffectChain::new(ctx) {
             Ok(e) => e,
             Err(err) => {
                 api.unregister_thumbnail(thumb);
@@ -523,124 +661,70 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             }
         };
 
-        // SAFETY: Building bottom wallpaper wrapper (`wallpaper_wrapper` -> `wallpaper_visual`).
-        let (wallpaper_wrapper, wallpaper_visual, wallpaper_scale) = unsafe {
+        // SAFETY: Building a single consolidated `composite_layer` with ONE `EffectChain`
+        // (`Blur -> Saturation -> ColorMatrix`) wrapping wallpaper -> desktop icons -> `#163` live windows.
+        let (composite_layer, wallpaper_wrapper, wallpaper_visual, wallpaper_scale) = unsafe {
             let dev = ctx.desktop_device();
+            let comp: IDCompositionVisual2 = dev.CreateVisual()?;
+            comp.SetEffect(&composite_effects.color)?;
+
             let wp_wrapper: IDCompositionVisual2 = dev.CreateVisual()?;
             let wp_visual: IDCompositionVisual2 = dev.CreateVisual()?;
             let wp_scale = dev.CreateScaleTransform()?;
             wp_visual.SetTransform(&wp_scale)?;
-            wp_wrapper.SetEffect(&wallpaper_effects.color)?;
             wp_wrapper.AddVisual(&wp_visual, false, None)?;
-            container.AddVisual(&wp_wrapper, false, None)?;
-            (wp_wrapper, wp_visual, wp_scale)
+            comp.AddVisual(&wp_wrapper, false, None)?;
+            container.AddVisual(&comp, false, None)?;
+            (comp, wp_wrapper, wp_visual, wp_scale)
         };
 
-        // Middle layer: live desktop icons (`#147` on Progman / WorkerW hosting SHELLDLL_DefView).
         let vscreen = query_virtual_screen();
         let fallback_vrect = vscreen_to_rect(vscreen);
-        let mut desktop_visual = None;
-        let mut desktop_thumb = 0isize;
-        let mut desktop_hwnd = None;
-        let mut desktop_rect = None;
-        let mut desktop_effects = None;
 
-        if let Some(desk_src) = find_desktop_shell_hwnd() {
-            let desk_rc = query_window_rect_or_vscreen(desk_src, fallback_vrect);
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
-                rcDestination: RECT {
-                    left: 0,
-                    top: 0,
-                    right: (desk_rc.right - desk_rc.left).max(1),
-                    bottom: (desk_rc.bottom - desk_rc.top).max(1),
-                },
-                opacity: 255,
-                fVisible: true.into(),
-                ..Default::default()
-            };
-            let created_147 = [2u32, 0u32, 1u32].into_iter().find_map(|flags| {
-                api.create_single_thumbnail_visual(
-                    hwnd,
-                    desk_src,
-                    flags,
-                    &props,
-                    ctx.desktop_device(),
-                )
-                .ok()
-            });
-            if let Some((desk_vis, d_thumb)) = created_147 {
-                if let Ok(desk_fx) = EffectChain::new(ctx) {
-                    // SAFETY: Adding `#147` desktop thumbnail visual directly to `container` above `wallpaper_wrapper`.
-                    let add_ok = unsafe {
-                        desk_vis
-                            .SetEffect(&desk_fx.color)
-                            .and_then(|()| container.AddVisual(&desk_vis, true, &wallpaper_wrapper))
-                    };
-                    if add_ok.is_ok() {
-                        desktop_visual = Some(desk_vis);
-                        desktop_thumb = d_thumb;
-                        desktop_hwnd = Some(desk_src);
-                        desktop_rect = Some(desk_rc);
-                        desktop_effects = Some(desk_fx);
-                    } else {
-                        api.unregister_thumbnail(d_thumb);
-                    }
-                } else {
-                    api.unregister_thumbnail(d_thumb);
-                }
-            }
-        }
-
-        // Top layer: `#163` live app windows directly inside `container` with its own `SetEffect`!
-        let top_below = desktop_visual.as_ref().unwrap_or(&wallpaper_wrapper);
-        // SAFETY: Attaching `#163` `shared_visual` directly to `container` and committing before `#164`.
+        // Attach `#163` above `wallpaper_wrapper` (desktop icons `#147` inserted between them right below).
+        // SAFETY: Adding `#163` to `composite_layer` and committing once on the still-hidden `backdrop_hwnd`
+        // so DWM creates the shared visual slot before `#164` runs (zero flash of empty wallpaper).
         let attach_res = unsafe {
-            shared_visual
-                .SetEffect(&shared_effects.color)
-                .and_then(|()| container.AddVisual(&shared_visual, true, top_below))
+            composite_layer
+                .AddVisual(&shared_visual, true, &wallpaper_wrapper)
                 .and_then(|()| ctx.desktop_device().Commit())
         };
         if let Err(err) = attach_res {
             // SAFETY: Cleaning up visuals if initial DComp attachment fails.
             unsafe {
-                if let Some(dv) = &desktop_visual {
-                    let _ = container.RemoveVisual(dv);
-                }
-                let _ = container.RemoveVisual(&wallpaper_wrapper);
-            }
-            if desktop_thumb != 0 {
-                api.unregister_thumbnail(desktop_thumb);
+                let _ = composite_layer.RemoveVisual(&wallpaper_wrapper);
+                let _ = container.RemoveVisual(&composite_layer);
             }
             api.unregister_thumbnail(thumb);
             return Err(err.into());
         }
 
-        // SAFETY: Synchronizing DComp commit completion with DWM before `#164` updates.
+        // SAFETY: Waiting for DComp commit completion so `#164` succeeds on the first try.
         unsafe {
             let _ = ctx.desktop_device().WaitForCommitCompletion();
-            let _ = DwmFlush();
         }
 
         self.api = Some(api);
         self.container = Some(container.clone());
+        self.composite_layer = Some(composite_layer);
+        self.composite_effects = Some(composite_effects);
         self.wallpaper_wrapper = Some(wallpaper_wrapper);
         self.wallpaper_visual = Some(wallpaper_visual);
         self.wallpaper_scale = Some(wallpaper_scale);
-        self.wallpaper_effects = Some(wallpaper_effects);
-        self.desktop_visual = desktop_visual;
-        self.desktop_thumb = desktop_thumb;
-        self.desktop_hwnd = desktop_hwnd;
-        self.desktop_rect = desktop_rect;
-        self.desktop_effects = desktop_effects;
+        self.desktop_visual = None;
+        self.desktop_thumb = 0;
+        self.desktop_hwnd = None;
+        self.desktop_rect = None;
         self.shared_visual = Some(shared_visual);
         self.thumb = thumb;
-        self.shared_effects = Some(shared_effects);
+
+        self.rebind_desktop_icons_visual(ctx, hwnd, fallback_vrect);
 
         self.cached_vscreen = Some(vscreen);
         self.last_virtual_rect = None;
         self.last_excludes.clear();
         self.last_below_signature = 0;
+        self.last_clip_key = None;
         self.wallpaper_rect = None;
         self.wallpaper_has_image = false;
         Ok(())
@@ -654,14 +738,15 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         client_size: (u32, u32),
         refresh_z_order: bool,
         refresh_monitors: bool,
-    ) -> Result<(), GlassError> {
+    ) -> Result<bool, GlassError> {
         let Some(api) = self.api else {
-            return Ok(());
+            return Ok(false);
         };
         if self.shared_visual.is_none() {
-            return Ok(());
+            return Ok(false);
         }
 
+        let mut dirty = false;
         let vscreen = query_virtual_screen();
         let monitors_changed = refresh_monitors || self.cached_vscreen != Some(vscreen);
         self.cached_vscreen = Some(vscreen);
@@ -676,38 +761,25 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.last_client_origin = client_origin;
         self.last_client_size = client_size;
 
-        if monitors_changed || self.wallpaper_rect != Some(virtual_rect) {
-            let _ = self.bind_wallpaper(ctx, virtual_rect, monitors_changed);
+        if (monitors_changed || self.wallpaper_rect != Some(virtual_rect))
+            && self
+                .bind_wallpaper(ctx, virtual_rect, monitors_changed)
+                .is_ok()
+        {
+            dirty = true;
         }
 
-        if monitors_changed && self.desktop_thumb != 0 {
-            if let Some(desk_src) = self.desktop_hwnd {
-                let new_rc = query_window_rect_or_vscreen(desk_src, virtual_rect);
-                if self.desktop_rect != Some(new_rc) {
-                    self.desktop_rect = Some(new_rc);
-                    let props = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_RECTDESTINATION,
-                        rcDestination: RECT {
-                            left: 0,
-                            top: 0,
-                            right: (new_rc.right - new_rc.left).max(1),
-                            bottom: (new_rc.bottom - new_rc.top).max(1),
-                        },
-                        ..Default::default()
-                    };
-                    // SAFETY: Updating `#147` desktop thumbnail destination dimensions on monitor change.
-                    unsafe {
-                        let _ = DwmUpdateThumbnailProperties(self.desktop_thumb, &props);
-                    }
-                }
-            }
+        if (monitors_changed || self.desktop_thumb == 0)
+            && self.rebind_desktop_icons_visual(ctx, hwnd, virtual_rect)
+        {
+            dirty = true;
         }
 
-        self.update_all_layer_clips(vscreen)?;
+        if self.update_all_layer_clips(vscreen)? {
+            dirty = true;
+        }
 
         if refresh_z_order || self.last_virtual_rect != Some(virtual_rect) {
-            // Anchor Z-order traversal at `target_hwnd` (CabinetWClass), never `backdrop_hwnd`,
-            // so underlying apps are never accidentally added to `phwndsExclude`.
             let z_anchor = self
                 .target_hwnd
                 .filter(|h| !h.0.is_null())
@@ -718,7 +790,13 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
                 above_raw.push(z_anchor.0 as isize);
             }
             let excludes_raw = build_exclude_list(hwnd.0 as isize, &above_raw);
-            let below_sig = compute_below_window_signature_excluding(z_anchor, hwnd);
+            let target_rect = RECT {
+                left: client_origin.0,
+                top: client_origin.1,
+                right: client_origin.0 + client_size.0 as i32,
+                bottom: client_origin.1 + client_size.1 as i32,
+            };
+            let below_sig = compute_below_window_signature_for_rect(z_anchor, hwnd, target_rect);
 
             if self.last_virtual_rect != Some(virtual_rect)
                 || self.last_excludes != excludes_raw
@@ -787,10 +865,11 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
                 self.last_virtual_rect = Some(virtual_rect);
                 self.last_excludes = used_excludes;
                 self.last_below_signature = below_sig;
+                dirty = true;
             }
         }
 
-        Ok(())
+        Ok(dirty)
     }
 
     fn apply_effects(
@@ -803,17 +882,11 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         animate_ms: Option<u32>,
     ) -> Result<(), GlassError> {
         self.last_blur_radius = blur_radius.clamp(0.0, 60.0);
-        if let Some(effects) = &mut self.wallpaper_effects {
-            effects.apply(ctx, blur_radius, saturation, color_scale, luminosity_lift, animate_ms)?;
-        }
-        if let Some(effects) = &mut self.desktop_effects {
-            effects.apply(ctx, blur_radius, saturation, color_scale, luminosity_lift, animate_ms)?;
-        }
-        if let Some(effects) = &mut self.shared_effects {
+        if let Some(effects) = &mut self.composite_effects {
             effects.apply(ctx, blur_radius, saturation, color_scale, luminosity_lift, animate_ms)?;
         }
         if let Some(vscreen) = self.cached_vscreen {
-            self.update_all_layer_clips(vscreen)?;
+            let _ = self.update_all_layer_clips(vscreen)?;
         }
         Ok(())
     }
@@ -834,19 +907,22 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
 
     fn detach(&mut self) {
         if let Some(container) = &self.container {
-            // SAFETY: Removing direct sibling visuals from `container` and `wallpaper_visual` from `wallpaper_wrapper`.
+            // SAFETY: Removing consolidated `composite_layer` and its child visuals cleanly.
             unsafe {
-                if let Some(shared) = &self.shared_visual {
-                    let _ = container.RemoveVisual(shared);
-                }
-                if let Some(desk) = &self.desktop_visual {
-                    let _ = container.RemoveVisual(desk);
-                }
-                if let Some(wp_wrapper) = &self.wallpaper_wrapper {
-                    if let Some(wp) = &self.wallpaper_visual {
-                        let _ = wp_wrapper.RemoveVisual(wp);
+                if let Some(comp) = &self.composite_layer {
+                    if let Some(shared) = &self.shared_visual {
+                        let _ = comp.RemoveVisual(shared);
                     }
-                    let _ = container.RemoveVisual(wp_wrapper);
+                    if let Some(desk) = &self.desktop_visual {
+                        let _ = comp.RemoveVisual(desk);
+                    }
+                    if let Some(wp_wrapper) = &self.wallpaper_wrapper {
+                        if let Some(wp) = &self.wallpaper_visual {
+                            let _ = wp_wrapper.RemoveVisual(wp);
+                        }
+                        let _ = comp.RemoveVisual(wp_wrapper);
+                    }
+                    let _ = container.RemoveVisual(comp);
                 }
             }
         }
@@ -880,13 +956,13 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.wallpaper_wrapper = None;
         self.wallpaper_visual = None;
         self.wallpaper_scale = None;
-        self.shared_effects = None;
-        self.desktop_effects = None;
-        self.wallpaper_effects = None;
+        self.composite_layer = None;
+        self.composite_effects = None;
         self.container = None;
         self.last_virtual_rect = None;
         self.last_excludes.clear();
         self.last_below_signature = 0;
+        self.last_clip_key = None;
         self.wallpaper_rect = None;
         self.wallpaper_has_image = false;
     }
@@ -931,8 +1007,8 @@ impl BackdropProvider for Win11HostBackdrop {
         _client_size: (u32, u32),
         _refresh_z_order: bool,
         _refresh_monitors: bool,
-    ) -> Result<(), GlassError> {
-        Ok(())
+    ) -> Result<bool, GlassError> {
+        Ok(false)
     }
 
     fn apply_effects(
@@ -1087,18 +1163,25 @@ impl BackdropProvider for FrostedFallbackBackdrop {
         client_size: (u32, u32),
         _refresh_z_order: bool,
         refresh_monitors: bool,
-    ) -> Result<(), GlassError> {
+    ) -> Result<bool, GlassError> {
         let vscreen = query_virtual_screen();
         let monitors_changed = refresh_monitors || self.cached_vscreen != Some(vscreen);
         self.cached_vscreen = Some(vscreen);
         let virtual_rect = vscreen_to_rect(vscreen);
+        let geom_changed =
+            self.last_client_origin != client_origin || self.last_client_size != client_size;
         self.last_client_origin = client_origin;
         self.last_client_size = client_size;
 
+        let mut dirty = geom_changed || monitors_changed;
         if monitors_changed || self.wallpaper_rect != Some(virtual_rect) {
             let _ = self.bind_wallpaper(ctx, virtual_rect, monitors_changed);
+            dirty = true;
         }
-        self.update_clips(vscreen)
+        if dirty {
+            self.update_clips(vscreen)?;
+        }
+        Ok(dirty)
     }
 
     fn apply_effects(

@@ -81,6 +81,7 @@ static ORIG_DRAW_TEXT_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FILL_RECT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GDIP_FILL_RECT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UIRIBBON_PAT_BLT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OVERFLOW_PAT_BLT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UIRIBBON_GRADIENT_FILL: AtomicUsize = AtomicUsize::new(0);
 
 type FnGdipFillRectangle =
@@ -279,8 +280,29 @@ impl Drop for DualPassSurface {
     }
 }
 
-/// Converts dual-pass black/white BGRA pixels into premultiplied BGRA in-place in `black_bgra`.
+extern "C" {
+    fn et_extract_dual_pass_bgra_sse2(
+        black_bgra: *mut u8,
+        white_bgra: *const u8,
+        byte_len: usize,
+    );
+}
+
+/// Converts dual-pass black/white BGRA pixels into premultiplied BGRA in-place in `black_bgra`
+/// using the pure-C SSE2 kernel in `gdi_alpha_fast.c`.
 pub fn extract_dual_pass_premultiplied_bgra_in_place(black_bgra: &mut [u8], white_bgra: &[u8]) {
+    let len = black_bgra.len().min(white_bgra.len());
+    if len < 4 {
+        return;
+    }
+    // SAFETY: `len` is bounded by both slices' lengths, and the C SSE2 kernel reads/writes strictly within `len & !3`.
+    unsafe {
+        et_extract_dual_pass_bgra_sse2(black_bgra.as_mut_ptr(), white_bgra.as_ptr(), len);
+    }
+}
+
+#[cfg(test)]
+fn extract_dual_pass_premultiplied_bgra_scalar(black_bgra: &mut [u8], white_bgra: &[u8]) {
     let len = black_bgra.len().min(white_bgra.len());
     let mut i = 0;
     while i + 4 <= len {
@@ -774,13 +796,31 @@ unsafe extern "system" fn fill_rect_hook(hdc: HDC, lprc: *const RECT, hbr: HBRUS
     guard_hook(
         "FillRect",
         || {
-            if lprc.is_null() || IN_ALPHA_REPAIR.with(|f| f.get()) || !should_repair_dc(hdc) {
+            let is_overflow = crate::tray_overflow_glass::is_dc_or_thread_under_active_overflow(hdc);
+            if lprc.is_null()
+                || IN_ALPHA_REPAIR.with(|f| f.get())
+                || (!is_overflow && !should_repair_dc(hdc))
+            {
                 return call_orig_fill_rect(hdc, lprc, hbr);
             }
             let rc = *lprc;
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
             if w <= 0 || h <= 0 {
+                return 1;
+            }
+            if is_overflow {
+                crate::tray_overflow_glass::record_overflow_fillrect();
+                if let Some((r, g, b)) = resolve_brush_rgb(hdc, hbr) {
+                    let spread = r.max(g).max(b).saturating_sub(r.min(g).min(b));
+                    if spread > 16 {
+                        let _ = PatBlt(hdc, rc.left, rc.top, w, h, BLACKNESS);
+                        if blend_solid_1x1(hdc, rc, r, g, b, 64) {
+                            return 1;
+                        }
+                    }
+                }
+                let _ = PatBlt(hdc, rc.left, rc.top, w, h, BLACKNESS);
                 return 1;
             }
             if crate::glass_diag::is_diag_active() {
@@ -1330,6 +1370,65 @@ unsafe extern "system" fn uiribbon_gradient_fill_hook(
     )
 }
 
+unsafe fn call_orig_overflow_pat_blt(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: ROP_CODE,
+) -> BOOL {
+    let addr = ORIG_OVERFLOW_PAT_BLT.load(Ordering::Acquire);
+    if addr == 0 {
+        return PatBlt(hdc, x, y, w, h, rop);
+    }
+    let f: FnPatBlt = std::mem::transmute(addr);
+    f(hdc, x, y, w, h, rop)
+}
+
+unsafe extern "system" fn overflow_pat_blt_hook(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: ROP_CODE,
+) -> BOOL {
+    guard_hook(
+        "Overflow::PatBlt",
+        || {
+            if rop != PATCOPY
+                || w <= 0
+                || h <= 0
+                || IN_ALPHA_REPAIR.with(|f| f.get())
+                || !crate::tray_overflow_glass::is_dc_or_thread_under_active_overflow(hdc)
+            {
+                return call_orig_overflow_pat_blt(hdc, x, y, w, h, rop);
+            }
+            crate::tray_overflow_glass::record_overflow_patblt();
+            let hbr = HBRUSH(GetCurrentObject(hdc, OBJ_BRUSH).0);
+            if let Some((r, g, b)) = resolve_brush_rgb(hdc, hbr) {
+                let spread = r.max(g).max(b).saturating_sub(r.min(g).min(b));
+                if spread > 16 {
+                    let rc = RECT {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    };
+                    let _ = PatBlt(hdc, x, y, w, h, BLACKNESS);
+                    if blend_solid_1x1(hdc, rc, r, g, b, 64) {
+                        return BOOL(1);
+                    }
+                }
+            }
+            let _ = PatBlt(hdc, x, y, w, h, BLACKNESS);
+            BOOL(1)
+        },
+        || call_orig_overflow_pat_blt(hdc, x, y, w, h, rop),
+    )
+}
+
 pub unsafe fn ensure_lazy_iat_hooks_installed() {
     let targets = [
         "explorerframe.dll",
@@ -1451,6 +1550,49 @@ pub unsafe fn ensure_lazy_iat_hooks_installed() {
         }
     }
 
+    for (module, key) in [
+        ("explorer.exe", "explorer.exe:overflow"),
+        ("comctl32.dll", "comctl32.dll:overflow"),
+    ] {
+        if patched_set
+            .lock()
+            .map(|s| s.contains(key))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let mut any_patched = false;
+        if let Some(patch) =
+            install_iat_hook(module, "", "FillRect", fill_rect_hook as *const () as usize)
+        {
+            let _ = ORIG_FILL_RECT.compare_exchange(
+                0,
+                patch.original,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            new_patches.push(patch);
+            any_patched = true;
+        }
+        if let Some(patch) =
+            install_iat_hook(module, "", "PatBlt", overflow_pat_blt_hook as *const () as usize)
+        {
+            let _ = ORIG_OVERFLOW_PAT_BLT.compare_exchange(
+                0,
+                patch.original,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            new_patches.push(patch);
+            any_patched = true;
+        }
+        if any_patched {
+            if let Ok(mut guard) = patched_set.lock() {
+                guard.insert(key.to_string());
+            }
+        }
+    }
+
     if !new_patches.is_empty() {
         let store = IAT_PATCHES.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = store.lock() {
@@ -1550,5 +1692,38 @@ mod tests {
             classify_gdip_ribbon_fill(0xFFD0_00C0, 56.0, 24.0, true),
             GdipRibbonAction::ReplaceWithArgb(0x24D0_00C0)
         );
+    }
+
+    #[test]
+    fn test_sse2_dual_pass_matches_scalar_bit_exact() {
+        let mut seed: u32 = 0x1234_5678;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u8
+        };
+
+        for pixel_count in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 257, 1024] {
+            let mut black_sse = vec![0u8; pixel_count * 4];
+            let mut white = vec![0u8; pixel_count * 4];
+            for idx in 0..pixel_count * 4 {
+                black_sse[idx] = next_byte();
+                white[idx] = next_byte();
+            }
+            if pixel_count >= 4 {
+                // Force boundary pixels: full transparent, full opaque black, full opaque white, w < b clamp
+                black_sse[0..4].copy_from_slice(&[0, 0, 0, 0]);
+                white[0..4].copy_from_slice(&[255, 255, 255, 0]);
+                black_sse[4..8].copy_from_slice(&[0, 0, 0, 0]);
+                white[4..8].copy_from_slice(&[0, 0, 0, 0]);
+                black_sse[8..12].copy_from_slice(&[255, 255, 255, 0]);
+                white[8..12].copy_from_slice(&[255, 255, 255, 0]);
+                black_sse[12..16].copy_from_slice(&[240, 200, 180, 0]);
+                white[12..16].copy_from_slice(&[10, 5, 0, 0]);
+            }
+            let mut black_scalar = black_sse.clone();
+            extract_dual_pass_premultiplied_bgra_in_place(&mut black_sse, &white);
+            extract_dual_pass_premultiplied_bgra_scalar(&mut black_scalar, &white);
+            assert_eq!(black_sse, black_scalar, "mismatch at {pixel_count} pixels");
+        }
     }
 }

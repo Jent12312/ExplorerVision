@@ -1443,9 +1443,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let _ = save_glass_config(&guard.config);
                     let _ = publish_glass_state(&guard);
+                    if guard.config.shell_surfaces.start_menu || guard.config.shell_surfaces.search
+                    {
+                        let start = guard.config.shell_surfaces.start_menu;
+                        let search = guard.config.shell_surfaces.search;
+                        std::thread::spawn(move || {
+                            hook_injector::attach_to_uwp_shell_hosts(start, search);
+                        });
+                    }
                 } else {
                     let _ = save_glass_config(&guard.config);
                     let _ = publish_glass_state(&guard);
+                    if guard.config.shell_surfaces.start_menu || guard.config.shell_surfaces.search
+                    {
+                        let start = guard.config.shell_surfaces.start_menu;
+                        let search = guard.config.shell_surfaces.search;
+                        std::thread::spawn(move || {
+                            hook_injector::attach_to_uwp_shell_hosts(start, search);
+                        });
+                    }
                     if fx_changed {
                         explorer_fx::update_config(fx.clone());
                     }
@@ -1478,7 +1494,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     current_glass_payload()
                 };
-                let _ = payload;
+                if payload.config.mode == ExplorerBackdropMode::Glass
+                    && (payload.config.shell_surfaces.start_menu
+                        || payload.config.shell_surfaces.search)
+                {
+                    let start = payload.config.shell_surfaces.start_menu;
+                    let search = payload.config.shell_surfaces.search;
+                    std::thread::spawn(move || {
+                        hook_injector::attach_to_uwp_shell_hosts(start, search);
+                    });
+                }
                 save_timer.start(
                     slint::TimerMode::SingleShot,
                     std::time::Duration::from_millis(250),
@@ -2365,6 +2390,9 @@ fn sync_glass_to_settings_ui(ui: &SettingsWindow, payload: &GlassLivePayload) {
     ui.set_glass_tb_tint_opacity_pct((profile.tint_opacity * 100.0).round() as i32);
     ui.set_glass_tb_noise_intensity_pct((profile.noise_intensity * 100.0).round() as i32);
     ui.set_glass_tb_highlight_opacity_pct((profile.highlight_opacity * 100.0).round() as i32);
+    ui.set_glass_start_enabled(cfg.shell_surfaces.start_menu);
+    ui.set_glass_search_enabled(cfg.shell_surfaces.search);
+    ui.set_glass_tray_overflow_enabled(cfg.shell_surfaces.tray_overflow);
 }
 
 fn read_glass_config_from_ui(ui: &SettingsWindow, base: &GlassConfig) -> GlassConfig {
@@ -2397,6 +2425,9 @@ fn read_glass_config_from_ui(ui: &SettingsWindow, base: &GlassConfig) -> GlassCo
     profile.tint_opacity = ui.get_glass_tb_tint_opacity_pct() as f32 / 100.0;
     profile.noise_intensity = ui.get_glass_tb_noise_intensity_pct() as f32 / 100.0;
     profile.highlight_opacity = ui.get_glass_tb_highlight_opacity_pct() as f32 / 100.0;
+    cfg.shell_surfaces.start_menu = ui.get_glass_start_enabled();
+    cfg.shell_surfaces.search = ui.get_glass_search_enabled();
+    cfg.shell_surfaces.tray_overflow = ui.get_glass_tray_overflow_enabled();
 
     cfg.clamped()
 }

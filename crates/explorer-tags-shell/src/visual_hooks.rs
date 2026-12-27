@@ -279,6 +279,37 @@ pub fn refresh_all_explorer_windows() {
     }
 }
 
+#[inline]
+fn utf16_eq_ascii_icase(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    if slice.len() != bytes.len() {
+        return false;
+    }
+    slice.iter().zip(bytes.iter()).all(|(&w, &b)| {
+        let lo = if (b'A'..=b'Z').contains(&(w as u8)) && w < 128 {
+            w + 32
+        } else {
+            w
+        };
+        let b_lo = b.to_ascii_lowercase() as u16;
+        lo == b_lo
+    })
+}
+
+fn theme_class_tail(slice: &[u16]) -> &[u16] {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < slice.len() {
+        if slice[i] == b':' as u16 && slice[i + 1] == b':' as u16 {
+            start = i + 2;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    &slice[start..]
+}
+
 unsafe fn should_suppress_focus_border(h_theme: HTHEME, i_part_id: i32, i_state_id: i32) -> bool {
     if i_part_id != 3 || i_state_id != 1 || !live_fx_snapshot().hide_focus_rect {
         return false;
@@ -293,7 +324,7 @@ unsafe fn should_suppress_focus_border(h_theme: HTHEME, i_part_id: i32, i_state_
         return false;
     }
     let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..nul]).eq_ignore_ascii_case("ItemsView")
+    utf16_eq_ascii_icase(&buf[..nul], "ItemsView")
 }
 
 unsafe fn handle_glass_theme_bg(
@@ -304,7 +335,8 @@ unsafe fn handle_glass_theme_bg(
     p_rect: *const RECT,
     p_clip: *const RECT,
 ) -> Option<HRESULT> {
-    if !crate::explorer_glass::is_dc_under_active_glass(hdc) || p_rect.is_null() {
+    let is_overflow = crate::tray_overflow_glass::is_dc_or_thread_under_active_overflow(hdc);
+    if !is_overflow && !crate::explorer_glass::is_dc_under_active_glass(hdc) || p_rect.is_null() {
         return None;
     }
 
@@ -318,34 +350,55 @@ unsafe fn handle_glass_theme_bg(
         return None;
     }
     let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let full_cls = String::from_utf16_lossy(&buf[..nul]);
-    let cls = full_cls.rsplit("::").next().unwrap_or(&full_cls);
+    let full_slice = &buf[..nul];
+    let cls = theme_class_tail(full_slice);
+    if is_overflow {
+        if (utf16_eq_ascii_icase(cls, "TrayNotify")
+            || utf16_eq_ascii_icase(cls, "TrayNotifyFlyout")
+            || utf16_eq_ascii_icase(cls, "TrayNotifyHoriz")
+            || utf16_eq_ascii_icase(cls, "TrayNotifyVert")
+            || utf16_eq_ascii_icase(cls, "Taskbar")
+            || utf16_eq_ascii_icase(cls, "Toolbar")
+            || utf16_eq_ascii_icase(cls, "Flyout")
+            || utf16_eq_ascii_icase(cls, "TaskBand")
+            || utf16_eq_ascii_icase(cls, "Button"))
+            && i_part_id <= 3
+        {
+            erase_rect_transparent(hdc, p_rect, p_clip);
+            crate::tray_overflow_glass::record_overflow_theme();
+            if i_state_id == 2 || i_state_id == 3 {
+                crate::panel_glass::draw_glass_hover_fill(
+                    hdc,
+                    *p_rect,
+                    i_state_id == 3,
+                    crate::explorer_glass::cached_is_dark(),
+                );
+            }
+            return Some(S_OK);
+        }
+        return None;
+    }
     let areas = crate::explorer_glass::current_glass_areas();
-    let is_dark = is_windows_apps_dark();
+    let is_dark = crate::explorer_glass::cached_is_dark();
     let rc = *p_rect;
     let clip_opt = (!p_clip.is_null()).then(|| *p_clip);
 
     let mut handled = false;
 
-    if cls.eq_ignore_ascii_case("Menu") || cls.eq_ignore_ascii_case("Tooltip") {
+    if utf16_eq_ascii_icase(cls, "Menu") || utf16_eq_ascii_icase(cls, "Tooltip") {
         handled = false;
-    } else if cls.eq_ignore_ascii_case("Progress") {
+    } else if utf16_eq_ascii_icase(cls, "Progress") {
         if areas.address_bar {
             let hwnd = windows::Win32::Graphics::Gdi::WindowFromDC(hdc);
             let is_addr_progress = if !hwnd.0.is_null() {
                 let mut buf_cls = [0u16; 64];
                 let n1 = GetClassNameW(hwnd, &mut buf_cls);
-                let c1 = if n1 > 0 {
-                    String::from_utf16_lossy(&buf_cls[..n1 as usize])
-                } else {
-                    String::new()
-                };
-                if c1 == "msctls_progress32" {
+                if n1 > 0 && utf16_eq_ascii_icase(&buf_cls[..n1 as usize], "msctls_progress32") {
                     true
                 } else if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd)
                 {
                     let n2 = GetClassNameW(parent, &mut buf_cls);
-                    n2 > 0 && String::from_utf16_lossy(&buf_cls[..n2 as usize]) == "Address Band Root"
+                    n2 > 0 && utf16_eq_ascii_icase(&buf_cls[..n2 as usize], "Address Band Root")
                 } else {
                     false
                 }
@@ -363,7 +416,7 @@ unsafe fn handle_glass_theme_bg(
                 }
             }
         }
-    } else if cls.eq_ignore_ascii_case("ScrollBar") {
+    } else if utf16_eq_ascii_icase(cls, "ScrollBar") {
         if areas.scrollbars {
             let hwnd = windows::Win32::Graphics::Gdi::WindowFromDC(hdc);
             let dpi = if !hwnd.0.is_null() {
@@ -376,7 +429,7 @@ unsafe fn handle_glass_theme_bg(
                 hdc, i_part_id, i_state_id, rc, clip_opt, dpi, is_dark,
             );
         }
-    } else if cls.eq_ignore_ascii_case("Header") {
+    } else if utf16_eq_ascii_icase(cls, "Header") {
         if areas.items_view {
             if i_part_id == 0 {
                 erase_rect_transparent(hdc, p_rect, p_clip);
@@ -391,7 +444,7 @@ unsafe fn handle_glass_theme_bg(
                 handled = true;
             }
         }
-    } else if cls.eq_ignore_ascii_case("AddressBand") || cls.eq_ignore_ascii_case("SearchBox") {
+    } else if utf16_eq_ascii_icase(cls, "AddressBand") || utf16_eq_ascii_icase(cls, "SearchBox") {
         if areas.address_bar {
             if i_part_id == 0 {
                 erase_rect_transparent(hdc, p_rect, p_clip);
@@ -404,20 +457,19 @@ unsafe fn handle_glass_theme_bg(
                 handled = true;
             }
         }
-    } else if cls.eq_ignore_ascii_case("ReBar")
-        || cls.eq_ignore_ascii_case("Rebar")
-        || cls.eq_ignore_ascii_case("TravelBand")
-        || cls.eq_ignore_ascii_case("BreadcrumbBar")
+    } else if utf16_eq_ascii_icase(cls, "ReBar")
+        || utf16_eq_ascii_icase(cls, "TravelBand")
+        || utf16_eq_ascii_icase(cls, "BreadcrumbBar")
     {
         if (areas.address_bar || areas.toolbar) && matches!(i_part_id, 0 | 1 | 3 | 6) {
             erase_rect_transparent(hdc, p_rect, p_clip);
             handled = true;
         }
-    } else if cls.eq_ignore_ascii_case("Toolbar")
-        || cls.eq_ignore_ascii_case("CommandModule")
-        || cls.eq_ignore_ascii_case("ReadingPane")
-        || cls.eq_ignore_ascii_case("PreviewPane")
-        || cls.eq_ignore_ascii_case("Ribbon")
+    } else if utf16_eq_ascii_icase(cls, "Toolbar")
+        || utf16_eq_ascii_icase(cls, "CommandModule")
+        || utf16_eq_ascii_icase(cls, "ReadingPane")
+        || utf16_eq_ascii_icase(cls, "PreviewPane")
+        || utf16_eq_ascii_icase(cls, "Ribbon")
     {
         if areas.toolbar {
             if i_part_id == 5 {
@@ -429,17 +481,17 @@ unsafe fn handle_glass_theme_bg(
                 handled = true;
             }
         }
-    } else if cls.eq_ignore_ascii_case("ExplorerNavPane") || cls.eq_ignore_ascii_case("TreeView") {
+    } else if utf16_eq_ascii_icase(cls, "ExplorerNavPane") || utf16_eq_ascii_icase(cls, "TreeView") {
         if areas.nav_pane && (i_part_id == 0 || (i_part_id == 1 && i_state_id == 0)) {
             erase_rect_transparent(hdc, p_rect, p_clip);
             handled = true;
         }
-    } else if cls.eq_ignore_ascii_case("ItemsView") || cls.eq_ignore_ascii_case("ListView") {
+    } else if utf16_eq_ascii_icase(cls, "ItemsView") || utf16_eq_ascii_icase(cls, "ListView") {
         if areas.items_view && (i_part_id == 0 || (i_part_id == 1 && i_state_id == 0)) {
             erase_rect_transparent(hdc, p_rect, p_clip);
             handled = true;
         }
-    } else if cls.eq_ignore_ascii_case("Status") {
+    } else if utf16_eq_ascii_icase(cls, "Status") {
         if areas.status_bar && (i_part_id == 0 || i_part_id == 1) {
             erase_rect_transparent(hdc, p_rect, p_clip);
             handled = true;
@@ -447,6 +499,7 @@ unsafe fn handle_glass_theme_bg(
     }
 
     if crate::glass_diag::is_diag_active() {
+        let full_cls = String::from_utf16_lossy(full_slice);
         let hwnd_cls = crate::glass_diag::dc_hwnd_class(hdc);
         crate::glass_diag::record_theme_draw(
             &full_cls,

@@ -1,0 +1,10 @@
+[package]
+name = "explorer-glass-uwp"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+cc = "1"

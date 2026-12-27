@@ -77,7 +77,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> quicklook-enabled: true;
     in-out property <bool> auto-check-updates: true;
-    in property <string> app-version-text: "v2.3.1";
+    in property <string> app-version-text: "v2.4.0";
     in property <bool> update-checking: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -121,6 +121,9 @@ export component SettingsWindow inherits Window {
     in-out property <int> glass-tb-tint-opacity-pct: 22;
     in-out property <int> glass-tb-noise-intensity-pct: 5;
     in-out property <int> glass-tb-highlight-opacity-pct: 14;
+    in-out property <bool> glass-start-enabled: true;
+    in-out property <bool> glass-search-enabled: true;
+    in-out property <bool> glass-tray-overflow-enabled: true;
 
     // Коллбэки оконной хромировки
     callback window-drag-started();
@@ -575,6 +578,9 @@ export component SettingsWindow inherits Window {
                         glass-tb-tint-opacity-pct <=> root.glass-tb-tint-opacity-pct;
                         glass-tb-noise-intensity-pct <=> root.glass-tb-noise-intensity-pct;
                         glass-tb-highlight-opacity-pct <=> root.glass-tb-highlight-opacity-pct;
+                        glass-start-enabled <=> root.glass-start-enabled;
+                        glass-search-enabled <=> root.glass-search-enabled;
+                        glass-tray-overflow-enabled <=> root.glass-tray-overflow-enabled;
                         glass-mode-selected(m) => { root.glass-mode-selected(m); }
                         glass-config-changed => { root.glass-config-changed(); }
                         glass-tint-theme-switched(t) => { root.glass-tint-theme-switched(t); }

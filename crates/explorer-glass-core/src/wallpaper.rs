@@ -27,6 +27,9 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
     DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
@@ -37,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::graphics::{GlassError, GlassGraphicsContext};
 
-const MAX_WALLPAPER_DIM: u32 = 4096;
+const MAX_WALLPAPER_DIM: u32 = 8192;
 const MAX_DECODE_DIM: u32 = 16384;
 
 #[derive(Clone)]
@@ -72,7 +75,7 @@ impl From<DESKTOP_WALLPAPER_POSITION> for WallpaperPosition {
     }
 }
 
-/// Computes the GPU surface dimensions for the virtual desktop wallpaper, capping the longest side at `2560`
+/// Computes the GPU surface dimensions for the virtual desktop wallpaper, capping the longest side at `MAX_WALLPAPER_DIM`
 /// while preserving aspect ratio.
 pub fn compute_wallpaper_surface_size(vw: i32, vh: i32) -> (u32, u32) {
     let w = vw.max(1) as u32;
@@ -298,10 +301,135 @@ fn enumerate_active_monitor_rects() -> Vec<RECT> {
     rects
 }
 
+fn read_registry_str_value(hkey: HKEY, name: PCWSTR) -> Option<String> {
+    let mut buf = [0u16; 64];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: Querying a small null-terminated UTF-16 string value from an open registry key.
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if !ok || size < 2 {
+        return None;
+    }
+    let u16_len = (size as usize / 2).min(buf.len());
+    let len = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Reads the configured Windows wallpaper positioning mode from `HKCU\Control Panel\Desktop`.
+pub fn parse_registry_wallpaper_position(style: &str, tile: &str) -> WallpaperPosition {
+    match style.trim() {
+        "0" => {
+            if tile.trim() == "1" {
+                WallpaperPosition::Tile
+            } else {
+                WallpaperPosition::Center
+            }
+        }
+        "2" => WallpaperPosition::Stretch,
+        "6" => WallpaperPosition::Fit,
+        "10" => WallpaperPosition::Fill,
+        "22" => WallpaperPosition::Span,
+        _ => WallpaperPosition::Fill,
+    }
+}
+
+fn read_registry_wallpaper_position() -> WallpaperPosition {
+    let mut hkey = HKEY::default();
+    // SAFETY: Opening `HKCU\Control Panel\Desktop` read-only to read `WallpaperStyle` / `TileWallpaper`.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Control Panel\\Desktop"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+    };
+    if !opened {
+        return WallpaperPosition::Fill;
+    }
+    let style = read_registry_str_value(hkey, windows::core::w!("WallpaperStyle"))
+        .unwrap_or_else(|| "10".to_string());
+    let tile = read_registry_str_value(hkey, windows::core::w!("TileWallpaper"))
+        .unwrap_or_else(|| "0".to_string());
+    // SAFETY: `hkey` was opened successfully by `RegOpenKeyExW`.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    parse_registry_wallpaper_position(&style, &tile)
+}
+
+fn deduplicate_monitor_rects(rects: Vec<RECT>) -> Vec<RECT> {
+    let mut out: Vec<RECT> = Vec::with_capacity(rects.len());
+    for rc in rects {
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            continue;
+        }
+        if !out.contains(&rc) {
+            out.push(rc);
+        }
+    }
+    out
+}
+
+fn rect_overlap_area(a: RECT, b: RECT) -> i64 {
+    let ix0 = a.left.max(b.left) as i64;
+    let iy0 = a.top.max(b.top) as i64;
+    let ix1 = a.right.min(b.right) as i64;
+    let iy1 = a.bottom.min(b.bottom) as i64;
+    if ix1 > ix0 && iy1 > iy0 {
+        (ix1 - ix0) * (iy1 - iy0)
+    } else {
+        0
+    }
+}
+
+fn match_monitor_paths(
+    active_rects: &[RECT],
+    com_monitors: &[(RECT, Option<PathBuf>)],
+    default_path: Option<&PathBuf>,
+) -> Vec<(RECT, Option<PathBuf>)> {
+    active_rects
+        .iter()
+        .map(|&arc| {
+            // Exact rect match first, then highest overlap area.
+            let exact = com_monitors
+                .iter()
+                .find(|(rc, _)| *rc == arc)
+                .and_then(|(_, p)| p.clone());
+            let path = exact
+                .or_else(|| {
+                    com_monitors
+                        .iter()
+                        .filter_map(|(rc, p)| {
+                            let area = rect_overlap_area(arc, *rc);
+                            (area > 0 && p.is_some()).then_some((area, p.clone()))
+                        })
+                        .max_by_key(|(area, _)| *area)
+                        .and_then(|(_, p)| p)
+                })
+                .or_else(|| default_path.cloned());
+            (arc, path)
+        })
+        .collect()
+}
+
 fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout {
     let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
     // SAFETY: Querying system desktop background color via `GetSysColor(COLOR_DESKTOP)`.
     let fallback_bg = colorref_to_d2d(COLORREF(unsafe { GetSysColor(COLOR_DESKTOP) }));
+    let reg_pos = read_registry_wallpaper_position();
+    let active_rects = deduplicate_monitor_rects(enumerate_active_monitor_rects());
 
     // SAFETY: Querying Windows `IDesktopWallpaper` COM interface for per-monitor wallpaper paths and rects.
     let com_layout = unsafe {
@@ -312,7 +440,7 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
                 let pos = wp
                     .GetPosition()
                     .map(WallpaperPosition::from)
-                    .unwrap_or(WallpaperPosition::Fill);
+                    .unwrap_or(reg_pos);
                 let count = wp.GetMonitorDevicePathCount().ok()?;
                 let mut monitors = Vec::with_capacity(count as usize);
                 for idx in 0..count {
@@ -335,54 +463,39 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
                 if monitors.is_empty() {
                     return None;
                 }
-                if pos == WallpaperPosition::Span {
-                    let span_path = monitors.iter().find_map(|(_, p)| p.clone());
-                    return Some(DesktopWallpaperLayout {
-                        bg_color: bg,
-                        position: WallpaperPosition::Span,
-                        monitors: vec![(virtual_rect, span_path)],
-                    });
-                }
-                Some(DesktopWallpaperLayout {
-                    bg_color: bg,
-                    position: pos,
-                    monitors,
-                })
+                Some((bg, pos, monitors))
             })
     };
 
-    if let Some(mut layout) = com_layout {
-        let default_path = layout
-            .monitors
+    if let Some((bg, pos, com_monitors)) = com_layout {
+        let default_path = com_monitors
             .iter()
             .find_map(|(_, p)| p.clone())
             .or_else(fallback_wallpaper_path);
-        if let Some(ref fb) = default_path {
-            for (_, p) in &mut layout.monitors {
-                if p.is_none() {
-                    *p = Some(fb.clone());
-                }
-            }
+        if pos == WallpaperPosition::Span {
+            return DesktopWallpaperLayout {
+                bg_color: bg,
+                position: WallpaperPosition::Span,
+                monitors: vec![(virtual_rect, default_path)],
+            };
         }
-        if layout.position != WallpaperPosition::Span {
-            for active_rc in enumerate_active_monitor_rects() {
-                let already_covered = layout.monitors.iter().any(|(rc, _)| {
-                    rc.left == active_rc.left
-                        && rc.top == active_rc.top
-                        && rc.right == active_rc.right
-                        && rc.bottom == active_rc.bottom
-                });
-                if !already_covered {
-                    layout.monitors.push((active_rc, default_path.clone()));
-                }
-            }
-        }
-        return layout;
+        let monitors = if active_rects.is_empty() {
+            com_monitors
+                .into_iter()
+                .map(|(rc, p)| (rc, p.or_else(|| default_path.clone())))
+                .collect()
+        } else {
+            match_monitor_paths(&active_rects, &com_monitors, default_path.as_ref())
+        };
+        return DesktopWallpaperLayout {
+            bg_color: bg,
+            position: pos,
+            monitors,
+        };
     }
 
     let fb = fallback_wallpaper_path();
-    let active_rects = enumerate_active_monitor_rects();
-    let monitors = if active_rects.is_empty() {
+    let monitors = if reg_pos == WallpaperPosition::Span || active_rects.is_empty() {
         vec![(virtual_rect, fb)]
     } else {
         active_rects.into_iter().map(|rc| (rc, fb.clone())).collect()
@@ -390,7 +503,7 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
 
     DesktopWallpaperLayout {
         bg_color: fallback_bg,
-        position: WallpaperPosition::Fill,
+        position: reg_pos,
         monitors,
     }
 }
@@ -585,8 +698,89 @@ mod tests {
         assert_eq!(compute_wallpaper_surface_size(1920, 1080), (1920, 1080));
         assert_eq!(compute_wallpaper_surface_size(2560, 1440), (2560, 1440));
         assert_eq!(compute_wallpaper_surface_size(3840, 2160), (3840, 2160));
-        assert_eq!(compute_wallpaper_surface_size(5760, 1080), (4096, 768));
+        assert_eq!(compute_wallpaper_surface_size(3840, 1080), (3840, 1080));
+        assert_eq!(compute_wallpaper_surface_size(5120, 1440), (5120, 1440));
+        assert_eq!(compute_wallpaper_surface_size(5760, 1080), (5760, 1080));
+        assert_eq!(compute_wallpaper_surface_size(10240, 2560), (8192, 2048));
         assert_eq!(compute_wallpaper_surface_size(0, -10), (1, 1));
+    }
+
+    #[test]
+    fn test_dual_monitor_side_by_side_no_stretch() {
+        let (sw, sh) = compute_wallpaper_surface_size(3840, 1080);
+        assert_eq!((sw, sh), (3840, 1080));
+        let mon1 = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1080.0,
+        };
+        let mon2 = D2D_RECT_F {
+            left: 1920.0,
+            top: 0.0,
+            right: 3840.0,
+            bottom: 1080.0,
+        };
+        let (src1, dst1) =
+            compute_wallpaper_draw_rects(1920.0, 1080.0, mon1, WallpaperPosition::Fill, 1.0, 1.0)
+                .unwrap();
+        let (src2, dst2) =
+            compute_wallpaper_draw_rects(1920.0, 1080.0, mon2, WallpaperPosition::Fill, 1.0, 1.0)
+                .unwrap();
+        assert_eq!((src1.right - src1.left, src1.bottom - src1.top), (1920.0, 1080.0));
+        assert_eq!((dst1.left, dst1.right), (0.0, 1920.0));
+        assert_eq!((src2.right - src2.left, src2.bottom - src2.top), (1920.0, 1080.0));
+        assert_eq!((dst2.left, dst2.right), (1920.0, 3840.0));
+    }
+
+    #[test]
+    fn test_dual_monitor_negative_left_and_mixed_res() {
+        let left_rc = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let right_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768,
+        };
+        let vrect = RECT {
+            left: -1920,
+            top: 0,
+            right: 1366,
+            bottom: 1080,
+        };
+        let vw = vrect.right - vrect.left;
+        let vh = vrect.bottom - vrect.top;
+        assert_eq!(compute_wallpaper_surface_size(vw, vh), (3286, 1080));
+
+        let vx = vrect.left as f32;
+        let dst_left_x0 = (left_rc.left as f32) - vx;
+        let dst_left_x1 = (left_rc.right as f32) - vx;
+        let dst_right_x0 = (right_rc.left as f32) - vx;
+        let dst_right_x1 = (right_rc.right as f32) - vx;
+        assert_eq!((dst_left_x0, dst_left_x1), (0.0, 1920.0));
+        assert_eq!((dst_right_x0, dst_right_x1), (1920.0, 3286.0));
+
+        let p_default = PathBuf::from("default.jpg");
+        let p_alt = PathBuf::from("alt.jpg");
+        let matched = match_monitor_paths(
+            &[left_rc, right_rc],
+            &[(left_rc, Some(p_alt.clone()))],
+            Some(&p_default),
+        );
+        assert_eq!(matched[0], (left_rc, Some(p_alt)));
+        assert_eq!(matched[1], (right_rc, Some(p_default)));
+
+        assert_eq!(parse_registry_wallpaper_position("0", "0"), WallpaperPosition::Center);
+        assert_eq!(parse_registry_wallpaper_position("0", "1"), WallpaperPosition::Tile);
+        assert_eq!(parse_registry_wallpaper_position("2", "0"), WallpaperPosition::Stretch);
+        assert_eq!(parse_registry_wallpaper_position("6", "0"), WallpaperPosition::Fit);
+        assert_eq!(parse_registry_wallpaper_position("10", "0"), WallpaperPosition::Fill);
+        assert_eq!(parse_registry_wallpaper_position("22", "0"), WallpaperPosition::Span);
     }
 
     #[test]

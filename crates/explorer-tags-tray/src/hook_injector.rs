@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -5,11 +6,23 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use explorer_tags_core::{
-    ensure_storage_symbols_resolved, extract_pe_rsds, load_cached_storage_offsets,
-    system_windows_storage_path,
+    ensure_storage_symbols_resolved, extract_pe_rsds, get_uwp_shm_handles,
+    load_cached_storage_offsets, load_glass_config, system_windows_storage_path, GlassUwpInitParams,
+    GLASS_UWP_TARGET_SEARCH, GLASS_UWP_TARGET_START,
 };
-use windows::core::{w, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE};
+use windows::core::{w, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, FreeLibrary, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE, HLOCAL,
+    HMODULE,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+    TRUSTEE_W,
+};
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
@@ -22,8 +35,8 @@ use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeProcess, OpenProcess, WaitForSingleObject,
-    LPTHREAD_START_ROUTINE, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+    LPTHREAD_START_ROUTINE, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
@@ -48,6 +61,324 @@ pub struct NativeHooksStatus {
 
 static LAST_STATUS: OnceLock<Mutex<NativeHooksStatus>> = OnceLock::new();
 static WATCHER_ONCE: Once = Once::new();
+static UWP_ATTACHED_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn uwp_attached_pids() -> &'static Mutex<HashSet<u32>> {
+    UWP_ATTACHED_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn find_uwp_glass_dll_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("ExplorerGlassUwp.dll"));
+        }
+    }
+    candidates.push(explorer_tags_core::TagsStore::app_data_dir().join("ExplorerGlassUwp.dll"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("ExplorerGlassUwp.dll"),
+    );
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("debug")
+            .join("ExplorerGlassUwp.dll"),
+    );
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn list_uwp_target_pids(start_enabled: bool, search_enabled: bool) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    if !start_enabled && !search_enabled {
+        return out;
+    }
+    // SAFETY: Enumerating running processes via ToolHelp32 snapshot.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let _guard = OwnedHandle(snap);
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let nul = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..nul]);
+                if pe.th32ProcessID != 0 {
+                    if start_enabled && exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe") {
+                        out.push((pe.th32ProcessID, GLASS_UWP_TARGET_START));
+                    } else if search_enabled
+                        && (exe.eq_ignore_ascii_case("SearchApp.exe")
+                            || exe.eq_ignore_ascii_case("SearchUI.exe"))
+                    {
+                        out.push((pe.th32ProcessID, GLASS_UWP_TARGET_SEARCH));
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Grants `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) and `ALL RESTRICTED APPLICATION PACKAGES`
+/// (`S-1-15-2-2`) Read & Execute rights by merging ACEs into the existing file DACL so owner,
+/// Administrators, and SYSTEM permissions are preserved.
+pub fn ensure_appcontainer_read_execute_acl(path: &Path) {
+    let clean = path.to_string_lossy();
+    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    let mut path_w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE = 0x0012_00A9
+    const RX_ACCESS: u32 = 0x0012_00A9;
+
+    // SAFETY: Reading the existing file DACL, merging well-known AppContainer SID ACEs, writing back,
+    // and freeing all Win32 security allocations.
+    unsafe {
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if GetNamedSecurityInfoW(
+            PCWSTR(path_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_dacl),
+            None,
+            &mut sd,
+        )
+        .0 != 0
+        {
+            return;
+        }
+
+        let mut sids: Vec<PSID> = Vec::new();
+        for sid_str in [w!("S-1-15-2-1"), w!("S-1-15-2-2")] {
+            let mut psid = PSID::default();
+            if ConvertStringSidToSidW(sid_str, &mut psid).is_ok() && !psid.is_invalid() {
+                sids.push(psid);
+            }
+        }
+        if !sids.is_empty() {
+            let eas: Vec<EXPLICIT_ACCESS_W> = sids
+                .iter()
+                .map(|&psid| EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: RX_ACCESS,
+                    grfAccessMode: GRANT_ACCESS,
+                    grfInheritance: NO_INHERITANCE,
+                    Trustee: TRUSTEE_W {
+                        TrusteeForm: TRUSTEE_IS_SID,
+                        TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                        ptstrName: PWSTR(psid.0 as *mut u16),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+
+            let mut new_acl: *mut ACL = std::ptr::null_mut();
+            let existing = if old_dacl.is_null() {
+                None
+            } else {
+                Some(old_dacl as *const ACL)
+            };
+            if SetEntriesInAclW(Some(&eas), existing, &mut new_acl).0 == 0 && !new_acl.is_null() {
+                let _ = SetNamedSecurityInfoW(
+                    PCWSTR(path_w.as_mut_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    PSID::default(),
+                    PSID::default(),
+                    Some(new_acl),
+                    None,
+                );
+                let _ = LocalFree(HLOCAL(new_acl as *mut c_void));
+            }
+            for psid in sids {
+                let _ = LocalFree(HLOCAL(psid.0));
+            }
+        }
+        if !sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+    }
+}
+
+fn inject_uwp_glass_into_pid(
+    pid: u32,
+    target_kind: u32,
+    dll_path: &Path,
+    init_rva: usize,
+    shm_src: HANDLE,
+    evt_src: HANDLE,
+) -> Result<(), String> {
+    let clean_str = dll_path.to_string_lossy();
+    let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    let path_wide: Vec<u16> = Path::new(clean_str)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Standard Win32 cross-process DLL load + DuplicateHandle IPC init for UWP shell hosts.
+    unsafe {
+        let access = PROCESS_CREATE_THREAD
+            | PROCESS_QUERY_INFORMATION
+            | PROCESS_VM_OPERATION
+            | PROCESS_VM_WRITE
+            | PROCESS_VM_READ
+            | PROCESS_DUP_HANDLE;
+        let h_proc = OpenProcess(access, false, pid)
+            .map_err(|e| format!("OpenProcess(UWP {pid}): {e}"))?;
+        let _proc_guard = OwnedHandle(h_proc);
+
+        let mut remote_base = find_remote_module_base(pid, "ExplorerGlassUwp.dll");
+        if remote_base.is_none() {
+            let byte_len = path_wide.len() * std::mem::size_of::<u16>();
+            let remote_mem =
+                VirtualAllocEx(h_proc, None, byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if remote_mem.is_null() {
+                return Err(format!("VirtualAllocEx failed for UWP pid {pid}"));
+            }
+            if WriteProcessMemory(
+                h_proc,
+                remote_mem,
+                path_wide.as_ptr() as *const c_void,
+                byte_len,
+                None,
+            )
+            .is_err()
+            {
+                let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+                return Err(format!("WriteProcessMemory failed for UWP pid {pid}"));
+            }
+            let k32 = GetModuleHandleW(w!("kernel32.dll"))
+                .map_err(|e| format!("GetModuleHandleW(kernel32): {e}"))?;
+            let load_lib = GetProcAddress(k32, PCSTR(b"LoadLibraryW\0".as_ptr()))
+                .ok_or_else(|| "LoadLibraryW missing".to_string())?;
+            let load_routine: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(load_lib));
+            let h_thread =
+                CreateRemoteThread(h_proc, None, 0, load_routine, Some(remote_mem), 0, None)
+                    .map_err(|e| format!("CreateRemoteThread(LoadLibraryW UWP {pid}): {e}"))?;
+            let _ = WaitForSingleObject(h_thread, 8000);
+            let _ = CloseHandle(h_thread);
+            let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+            remote_base = find_remote_module_base(pid, "ExplorerGlassUwp.dll");
+        }
+
+        let Some(base) = remote_base else {
+            return Err(format!("ExplorerGlassUwp.dll failed to map into pid {pid}"));
+        };
+
+        let cur_proc = GetCurrentProcess();
+        let mut remote_shm = HANDLE::default();
+        let mut remote_evt = HANDLE::default();
+        DuplicateHandle(
+            cur_proc,
+            shm_src,
+            h_proc,
+            &mut remote_shm,
+            0x0006, // FILE_MAP_READ | FILE_MAP_WRITE
+            false,
+            windows::Win32::Foundation::DUPLICATE_HANDLE_OPTIONS(0),
+        )
+        .map_err(|e| format!("DuplicateHandle(shm -> UWP {pid}): {e}"))?;
+        DuplicateHandle(
+            cur_proc,
+            evt_src,
+            h_proc,
+            &mut remote_evt,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .map_err(|e| format!("DuplicateHandle(evt -> UWP {pid}): {e}"))?;
+
+        let params = GlassUwpInitParams {
+            shm_handle: remote_shm.0 as usize as u64,
+            event_handle: remote_evt.0 as usize as u64,
+            target_kind,
+            _pad: 0,
+        };
+        let params_len = std::mem::size_of::<GlassUwpInitParams>();
+        let remote_params =
+            VirtualAllocEx(h_proc, None, params_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote_params.is_null() {
+            return Err(format!("VirtualAllocEx(params) failed for UWP pid {pid}"));
+        }
+        if WriteProcessMemory(
+            h_proc,
+            remote_params,
+            &params as *const GlassUwpInitParams as *const c_void,
+            params_len,
+            None,
+        )
+        .is_err()
+        {
+            let _ = VirtualFreeEx(h_proc, remote_params, 0, MEM_RELEASE);
+            return Err(format!("WriteProcessMemory(params) failed for UWP pid {pid}"));
+        }
+
+        let init_fn: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(base + init_rva));
+        let h_init = CreateRemoteThread(h_proc, None, 0, init_fn, Some(remote_params), 0, None)
+            .map_err(|e| format!("CreateRemoteThread(ExplorerGlassUwpInit {pid}): {e}"))?;
+        let _ = WaitForSingleObject(h_init, 3000);
+        let _ = CloseHandle(h_init);
+        let _ = VirtualFreeEx(h_proc, remote_params, 0, MEM_RELEASE);
+    }
+
+    Ok(())
+}
+
+pub fn attach_to_uwp_shell_hosts(start_enabled: bool, search_enabled: bool) {
+    if !start_enabled && !search_enabled {
+        return;
+    }
+    let Some(dll_path) = find_uwp_glass_dll_path() else {
+        return;
+    };
+    ensure_appcontainer_read_execute_acl(&dll_path);
+    let Ok(init_rva) = get_local_export_rva(&dll_path, b"ExplorerGlassUwpInit\0") else {
+        return;
+    };
+    let Some((shm_src, evt_src)) = get_uwp_shm_handles() else {
+        return;
+    };
+
+    let targets = list_uwp_target_pids(start_enabled, search_enabled);
+    if let Ok(mut seen) = uwp_attached_pids().lock() {
+        seen.retain(|&pid| is_pid_alive(pid));
+    }
+    for (pid, target_kind) in targets {
+        let already = uwp_attached_pids()
+            .lock()
+            .map(|s| s.contains(&pid))
+            .unwrap_or(false);
+        if already {
+            continue;
+        }
+        if inject_uwp_glass_into_pid(pid, target_kind, &dll_path, init_rva, shm_src, evt_src).is_ok()
+        {
+            if let Ok(mut seen) = uwp_attached_pids().lock() {
+                seen.insert(pid);
+            }
+        }
+    }
+}
 
 fn status_lock() -> &'static Mutex<NativeHooksStatus> {
     LAST_STATUS.get_or_init(|| {
@@ -341,11 +672,28 @@ where
             .name("ExplorerTags-HookWatcher".to_string())
             .spawn(move || {
                 let mut st = attach_to_all_explorers(true);
+                let glass_cfg = load_glass_config();
+                if glass_cfg.mode == explorer_glass_core::ExplorerBackdropMode::Glass {
+                    attach_to_uwp_shell_hosts(
+                        glass_cfg.shell_surfaces.start_menu,
+                        glass_cfg.shell_surfaces.search,
+                    );
+                }
                 on_status_updated();
                 let mut last_full_scan = std::time::Instant::now();
 
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
+
+                    let cfg_now = load_glass_config();
+                    if cfg_now.mode == explorer_glass_core::ExplorerBackdropMode::Glass
+                        && (cfg_now.shell_surfaces.start_menu || cfg_now.shell_surfaces.search)
+                    {
+                        attach_to_uwp_shell_hosts(
+                            cfg_now.shell_surfaces.start_menu,
+                            cfg_now.shell_surfaces.search,
+                        );
+                    }
 
                     let pids = list_explorer_pids();
                     let all_alive = !st.attached_pids.is_empty()

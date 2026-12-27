@@ -28,6 +28,9 @@ export component GlassStudioView inherits ScrollView {
     in-out property <int> glass-tb-tint-opacity-pct: 22;
     in-out property <int> glass-tb-noise-intensity-pct: 5;
     in-out property <int> glass-tb-highlight-opacity-pct: 14;
+    in-out property <bool> glass-start-enabled: true;
+    in-out property <bool> glass-search-enabled: true;
+    in-out property <bool> glass-tray-overflow-enabled: true;
 
     property <bool> is-wide: root.width >= 660px;
     property <bool> is-ultra-wide: root.width >= 760px;
@@ -617,6 +620,48 @@ export component GlassStudioView inherits ScrollView {
                         step: 2;
                         value-edited(v) => { glass-taskbar-config-changed(); }
                     }
+                }
+            }
+        }
+
+        // 5. Пуск, Поиск и Трей
+        StudioCard {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "Пуск, Поиск и Трей";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                }
+
+                StudioSwitch {
+                    text: "Меню «Пуск»";
+                    checked <=> glass-start-enabled;
+                    toggled(val) => { glass-config-changed(); }
+                }
+
+                StudioSwitch {
+                    text: "Окно «Поиск»";
+                    checked <=> glass-search-enabled;
+                    toggled(val) => { glass-config-changed(); }
+                }
+
+                StudioSwitch {
+                    text: "Всплывающая панель трея";
+                    checked <=> glass-tray-overflow-enabled;
+                    toggled(val) => { glass-config-changed(); }
+                }
+
+                Text {
+                    text: "Оптику (размытие, тонировку, шум и кромку) эти окна наследуют из общих параметров стекла.";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 11px;
+                    color: StudioTheme.text-muted;
+                    wrap: word-wrap;
                 }
             }
         }

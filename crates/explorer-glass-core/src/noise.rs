@@ -151,7 +151,7 @@ mod tests {
         for tile in [&fine, &coarse, &rough] {
             assert_eq!(tile.bgra_premul.len(), (tile.width * tile.height * 4) as usize);
             let mut non_zero_alpha = 0usize;
-            for px in tile.bgra_premul.chunks_exact(4) {
+            for px in tile.bgra_premul.as_chunks::<4>().0 {
                 let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
                 assert!(b <= a && g <= a && r <= a, "premul invariant violated: {px:?}");
                 if a > 0 {
@@ -165,7 +165,9 @@ mod tests {
 
         let fine_mean_alpha: f64 = fine
             .bgra_premul
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[3] as f64)
             .sum::<f64>()
             / (fine.width * fine.height) as f64;

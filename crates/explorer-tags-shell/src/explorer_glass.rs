@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use explorer_glass_core::{
@@ -14,38 +14,51 @@ use explorer_tags_core::{
     GlassLivePayload, TagsStore,
 };
 use minhook::MinHook;
-use windows::core::HRESULT;
+use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, PatBlt, RedrawWindow, WindowFromDC, BLACKNESS, HDC,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_SHIFT,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, FOLDERID_ControlPanelFolder, RemoveWindowSubclass, SHGetKnownFolderIDList,
+    SHGetNameFromIDList, SetWindowSubclass, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetClientRect,
-    GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, PostMessageW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    TrackPopupMenu, UnhookWindowsHookEx, CWPSTRUCT, GA_PARENT, GA_ROOT, GWL_STYLE, HHOOK,
-    HTCAPTION, HTTRANSPARENT, MINMAXINFO, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
-    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_CALLWNDPROC, WINDOWPOS,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-    WM_NCRBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
-    WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_BORDER,
-    WS_CAPTION, WS_THICKFRAME,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows,
+    EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMenu, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SendMessageTimeoutW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CWPSTRUCT,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GA_PARENT, GA_ROOT,
+    GUITHREADINFO, GUI_INMOVESIZE, GWL_STYLE, HHOOK, HMENU, HTCAPTION, HTTRANSPARENT, MINMAXINFO,
+    MSG, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_MOVE, SC_RESTORE, SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_CALLWNDPROC, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_CLOSE, WM_GETMINMAXINFO, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_MOVE,
+    WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_NCRBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_PARENTNOTIFY, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SETTEXT,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 use crate::safety::{guard_hook, is_glass_disabled, reset_kill_switch, trigger_kill_switch};
@@ -54,20 +67,65 @@ use crate::titlebar_glass::CaptionOverlayChild;
 const SUBCLASS_ID: usize = 0x4547_4C53; // "EGLS"
 const CHILD_SUBCLASS_ID: usize = 0x4547_4348; // "EGCH"
 const ZSYNC_TIMER_ID: usize = 0x4547_5A53; // "EGZS"
+const UNCLOAK_FAILSAFE_TIMER_ID: usize = 0x4547_5543; // "EGUC"
+const UWP_FOLLOW_TIMER_ID: usize = 0x4547_5550; // "EGUP"
+const DRAG_FOLLOW_TIMER_ID: usize = 0x4547_4447; // "EGDG"
+const EVENT_OBJECT_CLOAKED_ID: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED_ID: u32 = 0x8018;
+const KILLSWITCH_HOTKEY_ID: i32 = 0x4547;
+
+const CHILD_ROLE_RIBBON: usize = 1 << 0;
+const CHILD_ROLE_TREEVIEW: usize = 1 << 1;
+const CHILD_ROLE_GLASS_ERASE: usize = 1 << 2;
+
+const AREA_TITLEBAR: u8 = 1 << 0;
+const AREA_ADDRESS_BAR: u8 = 1 << 1;
+const AREA_TOOLBAR: u8 = 1 << 2;
+const AREA_NAV_PANE: u8 = 1 << 3;
+const AREA_ITEMS_VIEW: u8 = 1 << 4;
+const AREA_SCROLLBARS: u8 = 1 << 5;
+const AREA_STATUS_BAR: u8 = 1 << 6;
+const AREA_ALL_MASK: u8 = 0x7F;
 
 type FnDwmExtendFrameIntoClientArea =
     unsafe extern "system" fn(HWND, *const MARGINS) -> HRESULT;
 type FnBeginPaint = unsafe extern "system" fn(HWND, *mut PAINTSTRUCT) -> HDC;
 type FnEndPaint = unsafe extern "system" fn(HWND, *const PAINTSTRUCT) -> BOOL;
+type FnShowWindow = unsafe extern "system" fn(HWND, SHOW_WINDOW_CMD) -> BOOL;
+type FnCreateWindowExW = unsafe extern "system" fn(
+    WINDOW_EX_STYLE,
+    PCWSTR,
+    PCWSTR,
+    WINDOW_STYLE,
+    i32,
+    i32,
+    i32,
+    i32,
+    HWND,
+    HMENU,
+    windows::Win32::Foundation::HINSTANCE,
+    *const c_void,
+) -> HWND;
 
 static ORIG_DWM_EXTEND_FRAME: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BEGIN_PAINT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_END_PAINT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SHOW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_WINDOW_EX_W: AtomicUsize = AtomicUsize::new(0);
+static GLASS_ACTIVE_FAST: AtomicBool = AtomicBool::new(false);
+static GLASS_AREAS_BITS: AtomicU8 = AtomicU8::new(AREA_ALL_MASK);
+static CACHED_IS_DARK: AtomicBool = AtomicBool::new(true);
+static LOCALIZED_CPL_NAME: OnceLock<Vec<u16>> = OnceLock::new();
 static LIVE_PAYLOAD: OnceLock<RwLock<GlassLivePayload>> = OnceLock::new();
 static ACTIVE_GLASS_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static EXCLUDED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static CLOSING_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
+static ZSYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
+static UWP_SYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
+static UWP_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+static EVENT_HOST_HWND: AtomicUsize = AtomicUsize::new(0);
 static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -90,6 +148,67 @@ thread_local! {
     static IN_GLASS_DETACH: Cell<bool> = const { Cell::new(false) };
     static GLASS_PAINT_DEPTH: Cell<u32> = const { Cell::new(0) };
     static IN_SURFACE_OP: Cell<bool> = const { Cell::new(false) };
+    static IN_OPEN_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct OpenHookGuard;
+
+impl OpenHookGuard {
+    fn try_enter() -> Option<Self> {
+        IN_OPEN_HOOK.with(|f| {
+            if f.get() {
+                None
+            } else {
+                f.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for OpenHookGuard {
+    fn drop(&mut self) {
+        IN_OPEN_HOOK.with(|f| f.set(false));
+    }
+}
+
+struct CloakGuard {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl CloakGuard {
+    unsafe fn enter(hwnd: HWND) -> Self {
+        set_window_cloak(hwnd, true);
+        let _ = SetTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID, 150, None);
+        Self { hwnd, active: true }
+    }
+}
+
+impl Drop for CloakGuard {
+    fn drop(&mut self) {
+        if self.active && !self.hwnd.0.is_null() {
+            // SAFETY: Always uncloak and cancel fail-safe timer on scope exit so Explorer can never stay invisible.
+            unsafe {
+                let _ = KillTimer(self.hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
+                set_window_cloak(self.hwnd, false);
+            }
+            self.active = false;
+        }
+    }
+}
+
+unsafe fn set_window_cloak(hwnd: HWND, cloak: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let val: BOOL = BOOL(if cloak { 1 } else { 0 });
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAK,
+        &val as *const BOOL as *const c_void,
+        std::mem::size_of::<BOOL>() as u32,
+    );
 }
 
 struct SurfaceOpGuard;
@@ -129,10 +248,105 @@ fn excluded_hwnds_lock() -> &'static Mutex<HashSet<isize>> {
     EXCLUDED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn closing_hwnds_lock() -> &'static Mutex<HashSet<isize>> {
+    CLOSING_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn sync_msg_id() -> u32 {
-    *SYNC_MSG_ID.get_or_init(|| unsafe {
-        RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassSyncMsg"))
+    *SYNC_MSG_ID.get_or_init(|| {
+        // SAFETY: Registering a process-wide custom Win32 window message identifier.
+        unsafe { RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassSyncMsg")) }
     })
+}
+
+fn zsync_msg_id() -> u32 {
+    *ZSYNC_MSG_ID.get_or_init(|| {
+        // SAFETY: Registering a process-wide custom Win32 window message identifier.
+        unsafe { RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassZSyncMsg")) }
+    })
+}
+
+fn uwp_sync_msg_id() -> u32 {
+    *UWP_SYNC_MSG_ID.get_or_init(|| {
+        // SAFETY: Registering a process-wide custom Win32 window message identifier.
+        unsafe { RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassUwpSyncMsg")) }
+    })
+}
+
+pub fn post_uwp_backdrop_sync() {
+    let raw = EVENT_HOST_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Posting async sync notification to the dedicated `ExplorerTagsGlassEventHost` window.
+    unsafe {
+        if !UWP_SYNC_PENDING.swap(true, Ordering::AcqRel)
+            && PostMessageW(hwnd, uwp_sync_msg_id(), WPARAM(0), LPARAM(0)).is_err()
+        {
+            UWP_SYNC_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
+unsafe fn sync_uwp_and_update_timer(host: HWND, opening: bool) {
+    thread_local! {
+        static INTERVAL: Cell<u32> = const { Cell::new(0) };
+    }
+    let Some(interval) = crate::uwp_shell_glass::sync_on_event_thread(opening) else { return };
+    if host.0.is_null() {
+        return;
+    }
+    // Resetting an existing timer on every move can starve WM_TIMER indefinitely.
+    INTERVAL.with(|current| {
+        if current.get() != interval {
+            if interval == 0 {
+                let _ = KillTimer(host, UWP_FOLLOW_TIMER_ID);
+                current.set(0);
+            } else if SetTimer(host, UWP_FOLLOW_TIMER_ID, interval, None) != 0 {
+                current.set(interval);
+            }
+        }
+    });
+}
+
+fn pack_areas(a: ExplorerGlassAreas) -> u8 {
+    let mut b = 0u8;
+    if a.titlebar { b |= AREA_TITLEBAR; }
+    if a.address_bar { b |= AREA_ADDRESS_BAR; }
+    if a.toolbar { b |= AREA_TOOLBAR; }
+    if a.nav_pane { b |= AREA_NAV_PANE; }
+    if a.items_view { b |= AREA_ITEMS_VIEW; }
+    if a.scrollbars { b |= AREA_SCROLLBARS; }
+    if a.status_bar { b |= AREA_STATUS_BAR; }
+    b
+}
+
+fn unpack_areas(b: u8) -> ExplorerGlassAreas {
+    ExplorerGlassAreas {
+        titlebar: (b & AREA_TITLEBAR) != 0,
+        address_bar: (b & AREA_ADDRESS_BAR) != 0,
+        toolbar: (b & AREA_TOOLBAR) != 0,
+        nav_pane: (b & AREA_NAV_PANE) != 0,
+        items_view: (b & AREA_ITEMS_VIEW) != 0,
+        scrollbars: (b & AREA_SCROLLBARS) != 0,
+        status_bar: (b & AREA_STATUS_BAR) != 0,
+    }
+}
+
+fn update_fast_caches(payload: &GlassLivePayload) {
+    let active = !payload.kill_switch && payload.config.mode == ExplorerBackdropMode::Glass;
+    GLASS_ACTIVE_FAST.store(active, Ordering::Release);
+    GLASS_AREAS_BITS.store(pack_areas(payload.config.explorer_areas), Ordering::Release);
+    CACHED_IS_DARK.store(detect_system_theme("auto").is_dark, Ordering::Release);
+}
+
+pub fn cached_is_dark() -> bool {
+    CACHED_IS_DARK.load(Ordering::Relaxed)
+}
+
+pub fn refresh_cached_theme() {
+    CACHED_IS_DARK.store(detect_system_theme("auto").is_dark, Ordering::Release);
 }
 
 pub fn current_glass_payload() -> GlassLivePayload {
@@ -147,21 +361,18 @@ pub fn current_glass_config() -> GlassConfig {
 }
 
 pub fn current_glass_areas() -> ExplorerGlassAreas {
-    current_glass_config().explorer_areas
+    unpack_areas(GLASS_AREAS_BITS.load(Ordering::Relaxed))
 }
 
 pub fn is_glass_mode_active() -> bool {
-    if is_glass_disabled() {
-        return false;
-    }
-    let payload = current_glass_payload();
-    !payload.kill_switch && payload.config.mode == ExplorerBackdropMode::Glass
+    !is_glass_disabled() && GLASS_ACTIVE_FAST.load(Ordering::Relaxed)
 }
 
 pub fn is_hwnd_under_active_glass(hwnd: HWND) -> bool {
     if !is_glass_mode_active() || hwnd.0.is_null() {
         return false;
     }
+    // SAFETY: Resolving top-level ancestor HWND for membership check.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let target = if root.0.is_null() { hwnd } else { root };
     active_hwnds_lock()
@@ -171,17 +382,16 @@ pub fn is_hwnd_under_active_glass(hwnd: HWND) -> bool {
 }
 
 pub fn is_current_thread_under_active_glass() -> bool {
-    if !is_glass_mode_active() {
-        return false;
-    }
-    GLASS_PAINT_DEPTH.with(|d| d.get() > 0)
-        || THREAD_SURFACES.with(|m| m.try_borrow().map(|map| !map.is_empty()).unwrap_or(false))
+    // Only trust active BeginPaint/EndPaint depth so `#32770` Properties dialogs and Control Panel
+    // windows sharing a thread with an open glass Explorer window are never modified.
+    is_glass_mode_active() && GLASS_PAINT_DEPTH.with(|d| d.get() > 0)
 }
 
 pub fn is_dc_under_active_glass(hdc: HDC) -> bool {
     if !is_glass_mode_active() || hdc.is_invalid() {
         return false;
     }
+    // SAFETY: Resolving HWND owning `hdc` if any.
     let hwnd = unsafe { WindowFromDC(hdc) };
     if !hwnd.0.is_null() {
         is_hwnd_under_active_glass(hwnd)
@@ -190,16 +400,91 @@ pub fn is_dc_under_active_glass(hdc: HDC) -> bool {
     }
 }
 
-unsafe fn get_window_class(hwnd: HWND) -> String {
-    let mut cls = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut cls);
-    if len <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&cls[..len as usize])
+#[inline]
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    slice.len() == bytes.len()
+        && slice
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == b as u16)
 }
 
-unsafe fn is_explorer_top_window(hwnd: HWND) -> bool {
+#[inline]
+fn utf16_contains_slice(haystack: &[u16], needle: &[u16]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|win| win == needle)
+}
+
+fn utf16_contains_ascii_icase(haystack: &[u16], ascii_lower: &str) -> bool {
+    let nb = ascii_lower.as_bytes();
+    if nb.is_empty() || nb.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(nb.len()).any(|win| {
+        win.iter().zip(nb.iter()).all(|(&w, &b)| {
+            let lo = if w >= b'A' as u16 && w <= b'Z' as u16 {
+                w + 32
+            } else {
+                w
+            };
+            lo == b as u16
+        })
+    })
+}
+
+fn localized_control_panel_name() -> &'static [u16] {
+    LOCALIZED_CPL_NAME
+        .get_or_init(|| {
+            // SAFETY: Resolving localized display name of `FOLDERID_ControlPanelFolder` once via Shell COM APIs.
+            unsafe {
+                if let Ok(pidl) =
+                    SHGetKnownFolderIDList(&FOLDERID_ControlPanelFolder, KF_FLAG_DEFAULT.0 as u32, None)
+                {
+                    if !pidl.is_null() {
+                        let name_res = SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY);
+                        CoTaskMemFree(Some(pidl as *const c_void));
+                        if let Ok(pwstr) = name_res {
+                            let s = pwstr.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                return trimmed.encode_utf16().collect();
+                            }
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        })
+        .as_slice()
+}
+
+fn text_matches_control_panel(utf16: &[u16]) -> bool {
+    if utf16.is_empty() {
+        return false;
+    }
+    let cpl_loc = localized_control_panel_name();
+    if !cpl_loc.is_empty() && utf16_contains_slice(utf16, cpl_loc) {
+        return true;
+    }
+    if utf16_contains_ascii_icase(utf16, "control panel")
+        || utf16_contains_ascii_icase(utf16, "::{26ee0668-")
+        || utf16_contains_ascii_icase(utf16, "::{bb06c0e4-")
+    {
+        return true;
+    }
+    // Literal Russian fallback: "Панель управления"
+    const RU_CPL: [u16; 17] = [
+        0x041F, 0x0430, 0x043D, 0x0435, 0x043B, 0x044C, 0x0020, 0x0443, 0x043F, 0x0440, 0x0430,
+        0x0432, 0x043B, 0x0435, 0x043D, 0x0438, 0x044F,
+    ];
+    utf16_contains_slice(utf16, &RU_CPL)
+}
+
+unsafe fn is_explorer_top_window_stack(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
@@ -213,32 +498,100 @@ unsafe fn is_explorer_top_window(hwnd: HWND) -> bool {
     if !parent.0.is_null() && parent != desktop {
         return false;
     }
-    let cls = get_window_class(hwnd);
-    cls == "CabinetWClass" || cls == "ExploreWClass"
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len <= 0 {
+        return false;
+    }
+    let slice = &cls[..len as usize];
+    utf16_eq_ascii(slice, "CabinetWClass") || utf16_eq_ascii(slice, "ExploreWClass")
+}
+
+unsafe fn is_explorer_top_window(hwnd: HWND) -> bool {
+    is_explorer_top_window_stack(hwnd)
+}
+
+struct CplScanState {
+    explicit_cpl: bool,
+    has_direct_ui: bool,
+    has_def_view: bool,
+    has_shell_tab: bool,
+    address_is_cpl: bool,
 }
 
 unsafe extern "system" fn check_excluded_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let cls = get_window_class(hwnd);
-    if cls == "Control Panel" || cls == "CControlPanelView" {
-        let flag = &mut *(lparam.0 as *mut bool);
-        *flag = true;
+    let state = &mut *(lparam.0 as *mut CplScanState);
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let slice = &cls[..len as usize];
+    if utf16_eq_ascii(slice, "Control Panel") || utf16_eq_ascii(slice, "CControlPanelView") {
+        state.explicit_cpl = true;
         return BOOL(0);
+    }
+    if utf16_eq_ascii(slice, "SHELLDLL_DefView") {
+        state.has_def_view = true;
+    } else if utf16_eq_ascii(slice, "DirectUIHWND") {
+        state.has_direct_ui = true;
+    } else if utf16_eq_ascii(slice, "ShellTabWindowClass") {
+        state.has_shell_tab = true;
+    } else if utf16_eq_ascii(slice, "ToolbarWindow32") || utf16_eq_ascii(slice, "Edit") {
+        let mut txt = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut txt);
+        if tlen > 0 && text_matches_control_panel(&txt[..tlen as usize]) {
+            state.address_is_cpl = true;
+            return BOOL(0);
+        }
     }
     BOOL(1)
 }
 
 unsafe fn should_exclude_explorer_hwnd(hwnd: HWND) -> bool {
-    let cls = get_window_class(hwnd);
-    if cls == "#32770" {
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len > 0 && utf16_eq_ascii(&cls[..len as usize], "#32770") {
         return true;
     }
-    let mut is_cpl = false;
+
+    let mut title = [0u16; 256];
+    let tlen = GetWindowTextW(hwnd, &mut title);
+    let has_non_empty_title = tlen > 0;
+    if has_non_empty_title && text_matches_control_panel(&title[..tlen as usize]) {
+        return true;
+    }
+
+    let mut scan = CplScanState {
+        explicit_cpl: false,
+        has_direct_ui: false,
+        has_def_view: false,
+        has_shell_tab: false,
+        address_is_cpl: false,
+    };
     let _ = EnumChildWindows(
         hwnd,
         Some(check_excluded_child_proc),
-        LPARAM(&mut is_cpl as *mut bool as isize),
+        LPARAM(&mut scan as *mut CplScanState as isize),
     );
-    is_cpl
+    if scan.explicit_cpl || scan.address_is_cpl {
+        return true;
+    }
+    // Classic Win10 Control Panel applet pages (e.g. "Система" / System Properties) host
+    // ShellTabWindowClass + DirectUIHWND inside CabinetWClass WITHOUT SHELLDLL_DefView.
+    // Guard with `!already_active && is_visible && has_non_empty_title` so closing folders
+    // (whose SHELLDLL_DefView tears down before CabinetWClass) or hidden/new windows are never misclassified.
+    let already_active = active_hwnds_lock()
+        .lock()
+        .map(|s| s.contains(&(hwnd.0 as isize)))
+        .unwrap_or(false);
+    let is_visible = IsWindowVisible(hwnd).as_bool();
+    !already_active
+        && is_visible
+        && has_non_empty_title
+        && scan.has_shell_tab
+        && scan.has_direct_ui
+        && !scan.has_def_view
 }
 
 unsafe fn extend_frame_full(hwnd: HWND) {
@@ -317,7 +670,7 @@ unsafe fn sync_caption_overlay_for_hwnd(hwnd: HWND) {
         d => d,
     };
     let is_max = IsZoomed(hwnd).as_bool();
-    let is_dark = detect_system_theme("auto").is_dark;
+    let is_dark = cached_is_dark();
     let corner_dip = current_glass_config().corner_radius;
 
     let (hovered, pressed, is_active) = THREAD_CAPTION_STATE.with(|st| {
@@ -394,28 +747,35 @@ unsafe fn move_caption_overlay_fast(hwnd: HWND, win_left: i32, win_top: i32, win
     });
 }
 
-unsafe fn is_glass_child_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "UIRibbonWorkPane"
-            | "UIRibbonCommandBarDock"
-            | "UIRibbonCommandBar"
-            | "NUIPane"
-            | "NetUIHWND"
-            | "WorkerW"
-            | "ReBarWindow32"
-            | "TravelBand"
-            | "UpBand"
-            | "Address Band Root"
-            | "Breadcrumb Parent"
-            | "UniversalSearchBand"
-            | "Search Box"
-            | "SearchEditBoxWrapperClass"
-            | "ToolbarWindow32"
-            | "Edit"
-            | "SysHeader32"
-            | "SysTreeView32"
-    )
+fn classify_child_role_bits(slice: &[u16]) -> usize {
+    let is_ribbon = utf16_eq_ascii(slice, "UIRibbonWorkPane")
+        || utf16_eq_ascii(slice, "UIRibbonCommandBarDock")
+        || utf16_eq_ascii(slice, "UIRibbonCommandBar")
+        || utf16_eq_ascii(slice, "NUIPane")
+        || utf16_eq_ascii(slice, "NetUIHWND");
+    if is_ribbon {
+        return CHILD_ROLE_RIBBON | CHILD_ROLE_GLASS_ERASE;
+    }
+    if utf16_eq_ascii(slice, "SysTreeView32") {
+        return CHILD_ROLE_TREEVIEW;
+    }
+    let is_glass_erase = utf16_eq_ascii(slice, "WorkerW")
+        || utf16_eq_ascii(slice, "ReBarWindow32")
+        || utf16_eq_ascii(slice, "TravelBand")
+        || utf16_eq_ascii(slice, "UpBand")
+        || utf16_eq_ascii(slice, "Address Band Root")
+        || utf16_eq_ascii(slice, "Breadcrumb Parent")
+        || utf16_eq_ascii(slice, "UniversalSearchBand")
+        || utf16_eq_ascii(slice, "Search Box")
+        || utf16_eq_ascii(slice, "SearchEditBoxWrapperClass")
+        || utf16_eq_ascii(slice, "ToolbarWindow32")
+        || utf16_eq_ascii(slice, "Edit")
+        || utf16_eq_ascii(slice, "SysHeader32");
+    if is_glass_erase {
+        CHILD_ROLE_GLASS_ERASE
+    } else {
+        0
+    }
 }
 
 unsafe extern "system" fn child_glass_subclass_proc(
@@ -429,11 +789,13 @@ unsafe extern "system" fn child_glass_subclass_proc(
     guard_hook(
         "child_glass_subclass",
         || {
+            let role_bits = ref_data & 0x7;
+            let root_key = (ref_data & !0x7) as isize;
             if umsg == WM_NCDESTROY {
                 let key = hwnd.0 as isize;
                 THREAD_CHILD_SUBCLASSES.with(|m| {
                     if let Ok(mut map) = m.try_borrow_mut() {
-                        if let Some(set) = map.get_mut(&(ref_data as isize)) {
+                        if let Some(set) = map.get_mut(&root_key) {
                             set.remove(&key);
                         }
                     }
@@ -443,7 +805,6 @@ unsafe extern "system" fn child_glass_subclass_proc(
             }
 
             if is_hwnd_under_active_glass(hwnd) {
-                let cls = get_window_class(hwnd);
                 if umsg == WM_NCHITTEST && current_glass_areas().titlebar {
                     let root = GetAncestor(hwnd, GA_ROOT);
                     let target = if root.0.is_null() { hwnd } else { root };
@@ -459,24 +820,17 @@ unsafe extern "system" fn child_glass_subclass_proc(
                         dpi,
                     ) {
                         if crate::titlebar_glass::is_resize_hit_test(ht)
-                            || matches!(
-                                cls.as_str(),
-                                "UIRibbonCommandBarDock"
-                                    | "UIRibbonCommandBar"
-                                    | "UIRibbonWorkPane"
-                                    | "NUIPane"
-                                    | "NetUIHWND"
-                            )
+                            || (role_bits & CHILD_ROLE_RIBBON) != 0
                         {
                             return LRESULT(HTTRANSPARENT as isize);
                         }
                     }
                 }
                 if umsg == WM_ERASEBKGND && wparam.0 != 0 {
-                    if cls == "SysTreeView32" {
+                    if (role_bits & CHILD_ROLE_TREEVIEW) != 0 {
                         return LRESULT(1);
                     }
-                    if is_glass_child_class(&cls) {
+                    if (role_bits & CHILD_ROLE_GLASS_ERASE) != 0 {
                         let mut rc = RECT::default();
                         if GetClientRect(hwnd, &mut rc).is_ok() {
                             let _ = PatBlt(
@@ -491,18 +845,18 @@ unsafe extern "system" fn child_glass_subclass_proc(
                         return LRESULT(1);
                     }
                 }
-                if current_glass_areas().scrollbars
+                if (role_bits & CHILD_ROLE_TREEVIEW) != 0
+                    && current_glass_areas().scrollbars
                     && matches!(
                         umsg,
                         WM_NCPAINT | WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_NCMOUSEMOVE | WM_NCMOUSELEAVE
                     )
-                    && cls == "SysTreeView32"
                 {
                     let dpi = match GetDpiForWindow(hwnd) {
                         0 => 96,
                         d => d,
                     };
-                    let is_dark = detect_system_theme("auto").is_dark;
+                    let is_dark = cached_is_dark();
                     if umsg == WM_NCPAINT {
                         let _ = crate::scrollbar_glass::draw_window_nc_scrollbars(hwnd, dpi, is_dark);
                         return LRESULT(0);
@@ -528,20 +882,30 @@ unsafe extern "system" fn enum_attach_child_proc(hwnd: HWND, lparam: LPARAM) -> 
             .and_then(|map| map.get(&root_key).map(|s| s.contains(&key)))
             .unwrap_or(false)
     });
-    if !already
-        && SetWindowSubclass(
+    if !already {
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls);
+        let role_bits = if len > 0 {
+            classify_child_role_bits(&cls[..len as usize])
+        } else {
+            0
+        };
+        // Encode role bits into the low 3 bits of dwRefData (HWNDs are >= 8-byte aligned on Win64).
+        let packed_ref = ((root_key as usize) & !0x7) | (role_bits & 0x7);
+        if SetWindowSubclass(
             hwnd,
             Some(child_glass_subclass_proc),
             CHILD_SUBCLASS_ID,
-            root_key as usize,
+            packed_ref,
         )
         .as_bool()
-    {
-        THREAD_CHILD_SUBCLASSES.with(|m| {
-            if let Ok(mut map) = m.try_borrow_mut() {
-                map.entry(root_key).or_default().insert(key);
-            }
-        });
+        {
+            THREAD_CHILD_SUBCLASSES.with(|m| {
+                if let Ok(mut map) = m.try_borrow_mut() {
+                    map.entry(root_key).or_default().insert(key);
+                }
+            });
+        }
     }
     BOOL(1)
 }
@@ -572,6 +936,13 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
         return;
     };
     let key = hwnd.0 as isize;
+    if closing_hwnds_lock()
+        .lock()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
+    {
+        return;
+    }
     let excluded = should_exclude_explorer_hwnd(hwnd);
     if let Ok(mut set) = excluded_hwnds_lock().lock() {
         if excluded {
@@ -621,7 +992,7 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
     if payload.diag_seq > 0 {
         crate::glass_diag::trigger_diag_capture(payload.diag_seq, hwnd);
     }
-    let is_dark = detect_system_theme("auto").is_dark;
+    let is_dark = cached_is_dark();
     let style = payload.config.surface_style_for_theme(is_dark);
 
     let exists = THREAD_SURFACES
@@ -690,7 +1061,7 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
             }
             sync_caption_overlay_for_hwnd(hwnd);
             attach_child_subclasses(hwnd);
-            let _ = SetTimer(hwnd, ZSYNC_TIMER_ID, 250, None);
+            let _ = SetTimer(hwnd, ZSYNC_TIMER_ID, 2000, None);
             let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     });
@@ -746,14 +1117,23 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 sync_surface_on_ui_thread(hwnd);
                 return LRESULT(0);
             }
+            if umsg == zsync_msg_id() {
+                with_surface_mut(key, |ctx, surf| {
+                    let _ = surf.ensure_z_order(ctx);
+                });
+                return LRESULT(0);
+            }
 
-            if umsg == WM_KEYDOWN && wparam.0 == 'G' as usize {
-                let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
-                let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-                let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-                if ctrl && alt && shift {
-                    trigger_kill_switch("Ctrl+Alt+Shift+G hotkey");
-                    sync_surface_on_ui_thread(hwnd);
+            if umsg == WM_SETTEXT {
+                let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
+                // Re-evaluate Control Panel / Properties exclusion dynamically on folder navigation.
+                sync_surface_on_ui_thread(hwnd);
+                return res;
+            }
+            if umsg == WM_PARENTNOTIFY && is_hwnd_under_active_glass(hwnd) {
+                let ev = (wparam.0 & 0xFFFF) as u32;
+                if ev == 1 /* WM_CREATE */ {
+                    attach_child_subclasses(hwnd);
                 }
             }
 
@@ -1148,14 +1528,15 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                     let _ = surf.ensure_z_order(ctx);
                 });
                 sync_caption_overlay_for_hwnd(hwnd);
+            } else if umsg == WM_TIMER && wparam.0 == UNCLOAK_FAILSAFE_TIMER_ID {
+                let _ = KillTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
+                set_window_cloak(hwnd, false);
+                return LRESULT(0);
             } else if umsg == WM_TIMER && wparam.0 == ZSYNC_TIMER_ID {
                 crate::glass_diag::flush_if_expired();
-                crate::gdi_alpha::ensure_lazy_iat_hooks_installed();
-                attach_child_subclasses(hwnd);
                 with_surface_mut(key, |ctx, surf| {
                     let _ = surf.ensure_z_order(ctx);
                 });
-                sync_caption_overlay_for_hwnd(hwnd);
                 return LRESULT(0);
             } else if umsg == WM_DPICHANGED {
                 let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
@@ -1189,6 +1570,7 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 || umsg == WM_SETTINGCHANGE
                 || umsg == WM_DWMCOMPOSITIONCHANGED
             {
+                refresh_cached_theme();
                 if umsg == WM_SETTINGCHANGE {
                     with_surface_mut(key, |ctx, surf| {
                         let _ = surf.refresh_wallpaper(ctx);
@@ -1200,7 +1582,16 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                     }
                 });
                 sync_surface_on_ui_thread(hwnd);
+            } else if umsg == WM_CLOSE {
+                if let Ok(mut set) = closing_hwnds_lock().lock() {
+                    set.insert(key);
+                }
             } else if umsg == WM_DESTROY {
+                if let Ok(mut set) = closing_hwnds_lock().lock() {
+                    set.insert(key);
+                }
+                let _ = KillTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
+                set_window_cloak(hwnd, false);
                 let _ = THREAD_LIVE_RESIZE.with(|st| {
                     st.try_borrow_mut()
                         .ok()
@@ -1212,7 +1603,9 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                     ov.detach();
                 }
             } else if umsg == WM_NCDESTROY {
+                let _ = KillTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
                 let _ = KillTimer(hwnd, ZSYNC_TIMER_ID);
+                set_window_cloak(hwnd, false);
                 let _ = THREAD_LIVE_RESIZE.with(|st| {
                     st.try_borrow_mut()
                         .ok()
@@ -1246,6 +1639,9 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 }
                 let _ = THREAD_CAPTION_STATE
                     .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
+                if let Ok(mut set) = closing_hwnds_lock().lock() {
+                    set.remove(&key);
+                }
                 if let Ok(mut set) = excluded_hwnds_lock().lock() {
                     set.remove(&key);
                 }
@@ -1291,6 +1687,13 @@ unsafe extern "system" fn one_shot_callwnd_hook(
 
 unsafe fn dispatch_sync_to_hwnd(hwnd: HWND, force_sync: bool) {
     let key = hwnd.0 as isize;
+    if closing_hwnds_lock()
+        .lock()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
+    {
+        return;
+    }
     let already_subclassed = subclassed_hwnds_lock()
         .lock()
         .map(|s| s.contains(&key))
@@ -1433,6 +1836,115 @@ unsafe extern "system" fn end_paint_hook(hwnd: HWND, lp_paint: *const PAINTSTRUC
     )
 }
 
+unsafe fn subclass_explorer_window_on_thread(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let already = subclassed_hwnds_lock()
+        .lock()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false);
+    if !already
+        && SetWindowSubclass(hwnd, Some(explorer_glass_subclass_proc), SUBCLASS_ID, 0).as_bool()
+    {
+        if let Ok(mut set) = subclassed_hwnds_lock().lock() {
+            set.insert(key);
+        }
+    }
+}
+
+unsafe extern "system" fn create_window_ex_w_hook(
+    dw_ex_style: WINDOW_EX_STYLE,
+    lp_class_name: PCWSTR,
+    lp_window_name: PCWSTR,
+    dw_style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    n_width: i32,
+    n_height: i32,
+    hwnd_parent: HWND,
+    hmenu: HMENU,
+    hinstance: windows::Win32::Foundation::HINSTANCE,
+    lp_param: *const c_void,
+) -> HWND {
+    let orig: FnCreateWindowExW =
+        std::mem::transmute(ORIG_CREATE_WINDOW_EX_W.load(Ordering::Acquire));
+    guard_hook(
+        "CreateWindowExW",
+        || {
+            let hwnd = orig(
+                dw_ex_style,
+                lp_class_name,
+                lp_window_name,
+                dw_style,
+                x,
+                y,
+                n_width,
+                n_height,
+                hwnd_parent,
+                hmenu,
+                hinstance,
+                lp_param,
+            );
+            if !hwnd.0.is_null() && is_glass_mode_active() {
+                if let Some(_g) = OpenHookGuard::try_enter() {
+                    if is_explorer_top_window_stack(hwnd) && !should_exclude_explorer_hwnd(hwnd) {
+                        subclass_explorer_window_on_thread(hwnd);
+                        if (dw_style & WS_VISIBLE).0 != 0 {
+                            let _cloak = CloakGuard::enter(hwnd);
+                            sync_surface_on_ui_thread(hwnd);
+                        }
+                    }
+                }
+            }
+            hwnd
+        },
+        || {
+            orig(
+                dw_ex_style,
+                lp_class_name,
+                lp_window_name,
+                dw_style,
+                x,
+                y,
+                n_width,
+                n_height,
+                hwnd_parent,
+                hmenu,
+                hinstance,
+                lp_param,
+            )
+        },
+    )
+}
+
+unsafe extern "system" fn show_window_hook(hwnd: HWND, n_cmd_show: SHOW_WINDOW_CMD) -> BOOL {
+    let orig: FnShowWindow = std::mem::transmute(ORIG_SHOW_WINDOW.load(Ordering::Acquire));
+    guard_hook(
+        "ShowWindow",
+        || {
+            if n_cmd_show != SW_HIDE && !hwnd.0.is_null() && is_glass_mode_active() {
+                if let Some(_g) = OpenHookGuard::try_enter() {
+                    let key = hwnd.0 as isize;
+                    let has_surface = THREAD_SURFACES
+                        .with(|m| m.try_borrow().map(|map| map.contains_key(&key)).unwrap_or(true));
+                    if !has_surface && is_explorer_top_window_stack(hwnd) {
+                        subclass_explorer_window_on_thread(hwnd);
+                        if !should_exclude_explorer_hwnd(hwnd) {
+                            let _cloak = CloakGuard::enter(hwnd);
+                            let res = orig(hwnd, n_cmd_show);
+                            if !should_exclude_explorer_hwnd(hwnd) {
+                                sync_surface_on_ui_thread(hwnd);
+                            }
+                            return res;
+                        }
+                    }
+                }
+            }
+            orig(hwnd, n_cmd_show)
+        },
+        || orig(hwnd, n_cmd_show),
+    )
+}
+
 pub unsafe fn install_explorer_glass_hooks() {
     if let Ok(hmod) = GetModuleHandleW(windows::core::w!("dwmapi.dll")) {
         if let Some(proc) = GetProcAddress(hmod, windows::core::s!("DwmExtendFrameIntoClientArea"))
@@ -1460,7 +1972,267 @@ pub unsafe fn install_explorer_glass_hooks() {
                 ORIG_END_PAINT.store(orig as usize, Ordering::Release);
             }
         }
+        if let Some(proc) = GetProcAddress(user32, windows::core::s!("CreateWindowExW")) {
+            if let Ok(orig) =
+                MinHook::create_hook(proc as *mut c_void, create_window_ex_w_hook as *mut c_void)
+            {
+                ORIG_CREATE_WINDOW_EX_W.store(orig as usize, Ordering::Release);
+            }
+        }
+        if let Some(proc) = GetProcAddress(user32, windows::core::s!("ShowWindow")) {
+            if let Ok(orig) =
+                MinHook::create_hook(proc as *mut c_void, show_window_hook as *mut c_void)
+            {
+                ORIG_SHOW_WINDOW.store(orig as usize, Ordering::Release);
+            }
+        }
     }
+}
+
+fn post_explorer_zsync_all() {
+    if !is_glass_mode_active() {
+        return;
+    }
+    let msg = zsync_msg_id();
+    let hwnds: Vec<isize> = active_hwnds_lock()
+        .lock()
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut c_void);
+        // SAFETY: Posting lightweight async Z-order sync message to active Explorer HWND.
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn shell_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if id_object != 0 /* OBJID_WINDOW */ || hwnd.0.is_null() {
+        return;
+    }
+    let host = HWND(EVENT_HOST_HWND.load(Ordering::Acquire) as *mut c_void);
+    if matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+        && GetAncestor(hwnd, GA_ROOT) != hwnd
+    {
+        return;
+    }
+    let mut name = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut name).max(0) as usize;
+    let class = &name[..len];
+    if utf16_eq_ascii(class, "ExplorerGlassBackdropHost")
+        || utf16_eq_ascii(class, "ExplorerGlassCaptionOverlay")
+    {
+        return;
+    }
+    let core_window = utf16_eq_ascii(class, "Windows.UI.Core.CoreWindow");
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART if !host.0.is_null() && is_glass_mode_active() => {
+            // Some window managers only report the final position of a drag.
+            let _ = SetTimer(host, DRAG_FOLLOW_TIMER_ID, 16, None);
+        }
+        EVENT_SYSTEM_MOVESIZEEND if !host.0.is_null() => {
+            let _ = KillTimer(host, DRAG_FOLLOW_TIMER_ID);
+            crate::taskbar_glass::post_taskbar_state_refresh();
+            post_uwp_backdrop_sync();
+        }
+        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_REORDER | EVENT_SYSTEM_MINIMIZEEND => {
+            post_explorer_zsync_all();
+            crate::taskbar_glass::post_taskbar_state_refresh();
+            sync_uwp_and_update_timer(host, core_window && event == EVENT_SYSTEM_FOREGROUND);
+        }
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if crate::tray_overflow_glass::is_overflow_window_class(hwnd) {
+                crate::tray_overflow_glass::sync_tray_overflow_window(true);
+            } else {
+                post_explorer_zsync_all();
+                crate::taskbar_glass::post_taskbar_geometry_refresh();
+                post_uwp_backdrop_sync();
+            }
+        }
+        EVENT_OBJECT_SHOW => {
+            if crate::tray_overflow_glass::is_overflow_window_class(hwnd) {
+                crate::tray_overflow_glass::sync_tray_overflow_window(true);
+            } else {
+                if is_explorer_top_window_stack(hwnd) {
+                    dispatch_sync_to_hwnd(hwnd, true);
+                }
+                post_explorer_zsync_all();
+                crate::taskbar_glass::post_taskbar_state_refresh();
+                sync_uwp_and_update_timer(host, core_window);
+            }
+        }
+        EVENT_OBJECT_HIDE => {
+            if crate::tray_overflow_glass::is_overflow_window_class(hwnd) {
+                crate::tray_overflow_glass::sync_tray_overflow_window(true);
+            } else {
+                post_explorer_zsync_all();
+                crate::taskbar_glass::post_taskbar_state_refresh();
+                sync_uwp_and_update_timer(host, false);
+            }
+        }
+        EVENT_OBJECT_CLOAKED_ID | EVENT_OBJECT_UNCLOAKED_ID => {
+            if crate::tray_overflow_glass::is_overflow_window_class(hwnd) {
+                crate::tray_overflow_glass::sync_tray_overflow_window(true);
+            }
+            crate::taskbar_glass::post_taskbar_geometry_refresh();
+            sync_uwp_and_update_timer(host, core_window && event == EVENT_OBJECT_UNCLOAKED_ID);
+        }
+        EVENT_OBJECT_NAMECHANGE => {
+            if is_explorer_top_window_stack(hwnd) {
+                dispatch_sync_to_hwnd(hwnd, true);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn hotkey_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == uwp_sync_msg_id() {
+        UWP_SYNC_PENDING.store(false, Ordering::Release);
+        sync_uwp_and_update_timer(hwnd, false);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == DRAG_FOLLOW_TIMER_ID {
+        // A closed window may never send MOVESIZEEND. Stop the fast timer
+        // as soon as the foreground thread leaves its move/size loop.
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if is_glass_mode_active() && GetGUIThreadInfo(0, &mut info).is_ok()
+            && info.flags.contains(GUI_INMOVESIZE)
+        {
+            crate::taskbar_glass::post_taskbar_geometry_refresh();
+            sync_uwp_and_update_timer(hwnd, false);
+        } else {
+            let _ = KillTimer(hwnd, DRAG_FOLLOW_TIMER_ID);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == UWP_FOLLOW_TIMER_ID {
+        sync_uwp_and_update_timer(hwnd, false);
+        return LRESULT(0);
+    }
+    if msg == WM_HOTKEY && wparam.0 as i32 == KILLSWITCH_HOTKEY_ID {
+        if !is_glass_disabled() {
+            trigger_kill_switch("Ctrl+Alt+Shift+G emergency hotkey");
+            sync_all_explorer_windows(true);
+            crate::taskbar_glass::sync_all_taskbar_windows(true);
+            crate::tray_overflow_glass::sync_tray_overflow_window(true);
+            sync_uwp_and_update_timer(hwnd, false);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = KillTimer(hwnd, UWP_FOLLOW_TIMER_ID);
+        let _ = KillTimer(hwnd, DRAG_FOLLOW_TIMER_ID);
+        EVENT_HOST_HWND.store(0, Ordering::Release);
+        let _ = UnregisterHotKey(hwnd, KILLSWITCH_HOTKEY_ID);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn spawn_hotkey_and_winevent_thread() {
+    let _ = std::thread::Builder::new()
+        .name("ExplorerTags-GlassEvents".to_string())
+        .spawn(|| {
+            // SAFETY: Creating a dedicated hidden message-only window to host `RegisterHotKey`
+            // and `WINEVENT_OUTOFCONTEXT` hooks with zero idle CPU polling.
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let cls = windows::core::w!("ExplorerTagsGlassEventHost");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(hotkey_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let host = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    cls,
+                    windows::core::w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap_or_default();
+
+                if !host.0.is_null() {
+                    EVENT_HOST_HWND.store(host.0 as usize, Ordering::Release);
+                    let mods: HOT_KEY_MODIFIERS =
+                        MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+                    let _ = RegisterHotKey(host, KILLSWITCH_HOTKEY_ID, mods, 'G' as u32);
+                    sync_uwp_and_update_timer(host, true);
+                }
+
+                let hook_fg = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(shell_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                let hook_obj = SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(shell_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                let hook_cloak = SetWinEventHook(
+                    EVENT_OBJECT_CLOAKED_ID,
+                    EVENT_OBJECT_UNCLOAKED_ID,
+                    None,
+                    Some(shell_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if !hook_fg.is_invalid() {
+                    let _ = UnhookWinEvent(hook_fg);
+                }
+                if !hook_obj.is_invalid() {
+                    let _ = UnhookWinEvent(hook_obj);
+                }
+                if !hook_cloak.is_invalid() {
+                    let _ = UnhookWinEvent(hook_cloak);
+                }
+            }
+        });
 }
 
 fn refresh_from_shm_if_changed() -> bool {
@@ -1476,6 +2248,7 @@ fn refresh_from_shm_if_changed() -> bool {
                         payload.capability = cached.backend;
                     }
                 }
+                update_fast_caches(&payload);
                 if let Ok(mut guard) = live_payload_lock().write() {
                     *guard = payload;
                 }
@@ -1493,6 +2266,7 @@ fn refresh_from_shm_if_changed() -> bool {
         if snap.payload.kill_switch {
             trigger_kill_switch("kill_switch flag set via IPC");
         }
+        update_fast_caches(&snap.payload);
         if let Ok(mut guard) = live_payload_lock().write() {
             *guard = snap.payload;
         }
@@ -1503,35 +2277,44 @@ fn refresh_from_shm_if_changed() -> bool {
 }
 
 pub fn start_glass_watcher_thread() {
+    let _ = localized_control_panel_name();
     let _ = refresh_from_shm_if_changed();
     sync_all_explorer_windows(true);
     crate::taskbar_glass::sync_all_taskbar_windows(true);
+    crate::tray_overflow_glass::sync_tray_overflow_window(true);
+    spawn_hotkey_and_winevent_thread();
 
     let mut last_tb_diag_seq = current_glass_payload().diag_seq;
-    std::thread::spawn(move || loop {
-        let signaled = wait_for_glass_update(33);
-        unsafe {
-            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
-            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-            let g_key = GetAsyncKeyState('G' as i32) < 0;
-            if ctrl && alt && shift && g_key && !is_glass_disabled() {
-                trigger_kill_switch("Ctrl+Alt+Shift+G emergency hotkey");
+    let _ = std::thread::Builder::new()
+        .name("ExplorerTags-GlassShmWatcher".to_string())
+        .spawn(move || loop {
+            // Block on the named event (1000ms fallback when event is not created yet) — 0% idle CPU.
+            let signaled = wait_for_glass_update(1000);
+            let changed = refresh_from_shm_if_changed() || signaled;
+            crate::glass_diag::flush_if_expired();
+            let cur_diag_seq = current_glass_payload().diag_seq;
+            if cur_diag_seq != 0 && cur_diag_seq != last_tb_diag_seq {
+                last_tb_diag_seq = cur_diag_seq;
+                crate::taskbar_glass::sync_all_taskbar_windows(true);
+                crate::taskbar_glass::flush_taskbar_diag_file();
+            }
+            if changed {
                 sync_all_explorer_windows(true);
                 crate::taskbar_glass::sync_all_taskbar_windows(true);
+                crate::tray_overflow_glass::sync_tray_overflow_window(true);
+                post_uwp_backdrop_sync();
+            } else if is_glass_mode_active() {
+                // Recover a report published after the opening retry window,
+                // even if focus has already moved to another application.
+                let surfaces = current_glass_config().shell_surfaces;
+                if (surfaces.start_menu || surfaces.search)
+                    && explorer_tags_core::read_uwp_surface_reports().is_some_and(|(start, search)| {
+                        (surfaces.start_menu && start.visible != 0)
+                            || (surfaces.search && search.visible != 0)
+                    })
+                {
+                    post_uwp_backdrop_sync();
+                }
             }
-        }
-        let changed = refresh_from_shm_if_changed() || signaled;
-        crate::glass_diag::flush_if_expired();
-        let cur_diag_seq = current_glass_payload().diag_seq;
-        if cur_diag_seq != 0 && cur_diag_seq != last_tb_diag_seq {
-            last_tb_diag_seq = cur_diag_seq;
-            crate::taskbar_glass::sync_all_taskbar_windows(true);
-            crate::taskbar_glass::flush_taskbar_diag_file();
-        }
-        if changed || is_glass_mode_active() {
-            sync_all_explorer_windows(changed);
-            crate::taskbar_glass::sync_all_taskbar_windows(changed);
-        }
-    });
+        });
 }

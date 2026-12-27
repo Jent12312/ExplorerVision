@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute,
-    DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_CLOAKED,
     DWMWA_EXCLUDED_FROM_PEEK, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -100,11 +100,82 @@ fn ensure_backdrop_host_class() {
     });
 }
 
+fn query_hwnd_band(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    type FnGetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    // SAFETY: Dynamically resolving `user32!GetWindowBand` and querying the window's Z-band.
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return 0;
+        };
+        let Some(p_get) = GetProcAddress(user32, windows::core::s!("GetWindowBand")) else {
+            return 0;
+        };
+        let get_band = std::mem::transmute::<unsafe extern "system" fn() -> isize, FnGetWindowBand>(p_get);
+        let mut band = 0u32;
+        if get_band(hwnd, &mut band).as_bool() {
+            band
+        } else {
+            0
+        }
+    }
+}
+
+fn is_hwnd_cloaked(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    // SAFETY: Querying DWM cloak state for a live HWND.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn is_target_render_visible(hwnd: HWND, mode: TargetTransparencyMode) -> bool {
+    // SAFETY: Querying Win32 visibility and iconic state for `hwnd`.
+    let base_vis = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    if !base_vis {
+        return false;
+    }
+    if matches!(
+        mode,
+        TargetTransparencyMode::FlyoutAlpha | TargetTransparencyMode::ExternalComposited
+    ) {
+        return !is_hwnd_cloaked(hwnd);
+    }
+    true
+}
+
+// Windows 10 keeps an auxiliary Search CoreWindow around for typing in Start.
+// The shell cloaks other windows in its Search band independently of that
+// CoreWindow. Use our ordinary topmost host below the immersive bands instead.
+const ZBID_IMMERSIVE_SEARCH: u32 = 13;
+
+fn use_target_band(band: u32) -> bool {
+    band > 1 && band != ZBID_IMMERSIVE_SEARCH
+}
+
+#[test]
+fn search_host_stays_out_of_the_cloaked_band() {
+    assert!(!use_target_band(13));
+    assert!(use_target_band(6)); // Start
+    assert!(!use_target_band(1)); // desktop
+}
+
 fn create_backdrop_host_window(
     frame_rc: RECT,
     target_hwnd: HWND,
     visible: bool,
-) -> Result<HWND, GlassError> {
+) -> Result<(HWND, bool), GlassError> {
     let _dpi = DpiContextGuard::enter_pm_v2();
     ensure_backdrop_host_class();
     let fw = (frame_rc.right - frame_rc.left).max(1);
@@ -114,34 +185,104 @@ fn create_backdrop_host_window(
     } else {
         WS_POPUP | WS_DISABLED
     };
+    let target_band = query_hwnd_band(target_hwnd);
     // SAFETY: Creating an unowned, non-activating, click-through backdrop window without WS_EX_NOREDIRECTIONBITMAP,
-    // matching `target_hwnd` topmost band if present, positioning behind `target_hwnd`, extending DWM frame,
-    // marking DWMWA_EXCLUDED_FROM_PEEK, and flushing DWM before CreateTargetForHwnd + #163/#164 attach.
-    let hwnd = unsafe {
+    // matching `target_hwnd` topmost/Z-band if present, positioning behind `target_hwnd` (or HWND_TOPMOST when
+    // cross-band), extending DWM frame, marking DWMWA_EXCLUDED_FROM_PEEK, and flushing DWM before DComp attach.
+    let (hwnd, cross_band_topmost) = unsafe {
         let is_topmost =
             (GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0;
         let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-        if is_topmost {
+        if is_topmost || target_band > 1 {
             ex_style |= WS_EX_TOPMOST;
         }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let hwnd = CreateWindowExW(
-            ex_style,
-            w!("ExplorerGlassBackdropHost"),
-            w!(""),
-            style,
-            frame_rc.left,
-            frame_rc.top,
-            fw,
-            fh,
-            None,
-            None,
-            hinst,
-            None,
-        )?;
+        type FnCreateWindowInBand = unsafe extern "system" fn(
+            u32,
+            windows::core::PCWSTR,
+            windows::core::PCWSTR,
+            u32,
+            i32,
+            i32,
+            i32,
+            i32,
+            HWND,
+            windows::Win32::UI::WindowsAndMessaging::HMENU,
+            windows::Win32::Foundation::HINSTANCE,
+            *const std::ffi::c_void,
+            u32,
+        ) -> HWND;
+        let mut create_in_band_fn: Option<FnCreateWindowInBand> = None;
+        if use_target_band(target_band) {
+            if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+                if let Some(p_create) = GetProcAddress(user32, windows::core::s!("CreateWindowInBand")) {
+                    create_in_band_fn = Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        FnCreateWindowInBand,
+                    >(p_create));
+                }
+            }
+        }
+        let hwnd = if let Some(create_in_band) = create_in_band_fn {
+            let h = create_in_band(
+                ex_style.0,
+                w!("ExplorerGlassBackdropHost"),
+                w!(""),
+                style.0,
+                frame_rc.left,
+                frame_rc.top,
+                fw,
+                fh,
+                HWND::default(),
+                windows::Win32::UI::WindowsAndMessaging::HMENU::default(),
+                hinst.into(),
+                std::ptr::null(),
+                target_band,
+            );
+            if !h.0.is_null() {
+                h
+            } else {
+                CreateWindowExW(
+                    ex_style,
+                    w!("ExplorerGlassBackdropHost"),
+                    w!(""),
+                    style,
+                    frame_rc.left,
+                    frame_rc.top,
+                    fw,
+                    fh,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )?
+            }
+        } else {
+            CreateWindowExW(
+                ex_style,
+                w!("ExplorerGlassBackdropHost"),
+                w!(""),
+                style,
+                frame_rc.left,
+                frame_rc.top,
+                fw,
+                fh,
+                None,
+                None,
+                hinst,
+                None,
+            )?
+        };
+        let bd_band = query_hwnd_band(hwnd);
+        let cross_band_topmost = target_band > 1 && (bd_band == 0 || bd_band < target_band);
+        let insert_after = if cross_band_topmost {
+            HWND_TOPMOST
+        } else {
+            target_hwnd
+        };
         let _ = SetWindowPos(
             hwnd,
-            target_hwnd,
+            insert_after,
             frame_rc.left,
             frame_rc.top,
             fw,
@@ -163,9 +304,9 @@ fn create_backdrop_host_window(
             std::mem::size_of::<BOOL>() as u32,
         );
         let _ = DwmFlush();
-        hwnd
+        (hwnd, cross_band_topmost)
     };
-    Ok(hwnd)
+    Ok((hwnd, cross_band_topmost))
 }
 
 #[repr(C)]
@@ -186,12 +327,13 @@ struct WindowCompositionAttribData {
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
-const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetTransparencyMode {
     BlurBehindAlpha,
     TaskbarTransparentGradient,
+    FlyoutAlpha,
+    ExternalComposited,
 }
 
 fn set_window_accent_policy(hwnd: HWND, accent_state: u32, accent_flags: u32, gradient_color: u32) {
@@ -305,13 +447,20 @@ pub fn restore_taskbar_native_accent(target_hwnd: HWND) {
     if target_hwnd.0.is_null() {
         return;
     }
-    // SAFETY: Checking HWND validity and restoring Win10 Taskbar native blur-behind accent on detach/kill-switch.
+    // SAFETY: Drop our override, then ask Explorer to recompute the taskbar
+    // material using the current theme, accent and system transparency setting.
     unsafe {
         if !IsWindow(target_hwnd).as_bool() {
             return;
         }
     }
-    set_window_accent_policy(target_hwnd, ACCENT_ENABLE_BLURBEHIND, 2, 0x0000_0000);
+    set_window_accent_policy(target_hwnd, ACCENT_DISABLED, 0, 0);
+    // SAFETY: Asynchronous notification contains no pointers. By the time it
+    // runs the glass subclass has finished detaching on this same UI thread.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_DWMCOMPOSITIONCHANGED};
+        let _ = PostMessageW(target_hwnd, WM_DWMCOMPOSITIONCHANGED, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn query_visible_frame_and_insets(target_hwnd: HWND, is_taskbar: bool) -> (RECT, i32, i32) {
@@ -400,6 +549,8 @@ pub struct GlassSurface {
     is_dark: bool,
     in_live_resize: bool,
     transparency_mode: TargetTransparencyMode,
+    custom_frame_rect: Option<RECT>,
+    cross_band_topmost: bool,
     last_dpi: u32,
 
     client_size: (u32, u32),
@@ -419,10 +570,13 @@ impl Drop for GlassSurface {
         }
         if !self.hwnd.0.is_null() {
             match self.transparency_mode {
-                TargetTransparencyMode::BlurBehindAlpha => disable_target_per_pixel_alpha(self.hwnd),
-                TargetTransparencyMode::TaskbarTransparentGradient => {
-                    restore_taskbar_native_accent(self.hwnd)
+                TargetTransparencyMode::BlurBehindAlpha | TargetTransparencyMode::FlyoutAlpha => {
+                    disable_target_per_pixel_alpha(self.hwnd);
                 }
+                TargetTransparencyMode::TaskbarTransparentGradient => {
+                    restore_taskbar_native_accent(self.hwnd);
+                }
+                TargetTransparencyMode::ExternalComposited => {}
             }
             self.hwnd = HWND::default();
         }
@@ -460,6 +614,42 @@ impl GlassSurface {
         )
     }
 
+    pub fn attach_flyout(
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        capability: &DwmBackendCapability,
+        initial_style: &SurfaceStyle,
+    ) -> Result<Self, GlassError> {
+        Self::attach_with_mode(
+            ctx,
+            hwnd,
+            capability,
+            initial_style,
+            TargetTransparencyMode::FlyoutAlpha,
+        )
+    }
+
+    pub fn attach_external_rect(
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        custom_rect: Option<RECT>,
+        capability: &DwmBackendCapability,
+        initial_style: &SurfaceStyle,
+    ) -> Result<Self, GlassError> {
+        Self::attach_internal(
+            ctx,
+            hwnd,
+            capability,
+            initial_style,
+            TargetTransparencyMode::ExternalComposited,
+            custom_rect,
+        )
+    }
+
+    pub fn set_custom_frame_rect(&mut self, rect: Option<RECT>) {
+        self.custom_frame_rect = rect;
+    }
+
     pub fn attach_with_mode(
         ctx: &GlassGraphicsContext,
         hwnd: HWND,
@@ -467,21 +657,40 @@ impl GlassSurface {
         initial_style: &SurfaceStyle,
         transparency_mode: TargetTransparencyMode,
     ) -> Result<Self, GlassError> {
+        Self::attach_internal(ctx, hwnd, capability, initial_style, transparency_mode, None)
+    }
+
+    fn attach_internal(
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        capability: &DwmBackendCapability,
+        initial_style: &SurfaceStyle,
+        transparency_mode: TargetTransparencyMode,
+        custom_frame_rect: Option<RECT>,
+    ) -> Result<Self, GlassError> {
         // SAFETY: Validating target HWND and checking visibility before creating companion backdrop host.
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
             return Err(GlassError::InvalidWindow);
         }
-        // SAFETY: Querying target window visibility/iconic state; never attach to hidden/minimized windows.
-        let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-        if !is_visible {
+        if !is_target_render_visible(hwnd, transparency_mode) {
             return Err(GlassError::InvalidWindow);
         }
-        let is_taskbar = transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
-        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd, is_taskbar);
+        let is_taskbar = matches!(
+            transparency_mode,
+            TargetTransparencyMode::TaskbarTransparentGradient
+                | TargetTransparencyMode::FlyoutAlpha
+                | TargetTransparencyMode::ExternalComposited
+        );
+        let (frame_rc, inset_x, inset_y) = match custom_frame_rect {
+            Some(rc) if rc.right > rc.left && rc.bottom > rc.top => (rc, 0, 0),
+            _ => query_visible_frame_and_insets(hwnd, is_taskbar),
+        };
         let fw = (frame_rc.right - frame_rc.left).max(1) as u32;
         let fh = (frame_rc.bottom - frame_rc.top).max(1) as u32;
 
-        let backdrop_hwnd = create_backdrop_host_window(frame_rc, hwnd, is_visible)?;
+        // Zero-flash: create backdrop host HIDDEN until the first `#164` frame is committed & ready.
+        let (backdrop_hwnd, cross_band_topmost) =
+            create_backdrop_host_window(frame_rc, hwnd, false)?;
         let dev = ctx.desktop_device();
         // SAFETY: Creating a non-topmost DComp target on companion `backdrop_hwnd` (matching probe.rs:274).
         let target_res = unsafe {
@@ -590,19 +799,42 @@ impl GlassSurface {
             is_dark: initial_style.is_dark,
             in_live_resize: false,
             transparency_mode,
+            custom_frame_rect,
+            cross_band_topmost,
             last_dpi: 0,
             client_size: (fw, fh),
         };
 
         match transparency_mode {
-            TargetTransparencyMode::BlurBehindAlpha => enable_target_per_pixel_alpha(hwnd),
-            TargetTransparencyMode::TaskbarTransparentGradient => {
-                enable_taskbar_transparent_accent(hwnd)
+            TargetTransparencyMode::BlurBehindAlpha | TargetTransparencyMode::FlyoutAlpha => {
+                enable_target_per_pixel_alpha(hwnd);
             }
+            TargetTransparencyMode::TaskbarTransparentGradient => {
+                enable_taskbar_transparent_accent(hwnd);
+            }
+            TargetTransparencyMode::ExternalComposited => {}
         }
         surface.apply_style_no_commit(ctx, initial_style, None)?;
-        surface.sync_window_geometry_no_commit(ctx, hwnd, true, true)?;
+        surface.sync_window_geometry_no_commit_opt(ctx, hwnd, true, true, false)?;
         ctx.commit()?;
+        let insert_after = if surface.cross_band_topmost {
+            HWND_TOPMOST
+        } else {
+            hwnd
+        };
+        // SAFETY: Wait for the initial `#164` + tint + noise frame to finish compositing before revealing `backdrop_hwnd`.
+        unsafe {
+            let _ = ctx.desktop_device().WaitForCommitCompletion();
+            let _ = SetWindowPos(
+                backdrop_hwnd,
+                insert_after,
+                surface.last_frame_origin.0,
+                surface.last_frame_origin.1,
+                surface.client_size.0 as i32,
+                surface.client_size.1 as i32,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING | SWP_SHOWWINDOW,
+            );
+        }
 
         Ok(surface)
     }
@@ -680,34 +912,66 @@ impl GlassSurface {
     ) -> Result<(), GlassError> {
         let caller_is_pm_v2 = is_thread_per_monitor_v2();
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let (fx, fy, cw, ch) = if caller_is_pm_v2 {
-            let fx = win_origin.0 + self.frame_inset_x;
-            let fy = win_origin.1 + self.frame_inset_y;
-            let cw = (win_size.0 - self.frame_inset_x * 2).max(1) as u32;
-            let ch = (win_size.1 - self.frame_inset_x - self.frame_inset_y).max(1) as u32;
-            (fx, fy, cw, ch)
-        } else {
-            let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
-            let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
-            self.frame_inset_x = inset_x;
-            self.frame_inset_y = inset_y;
-            (
-                frame_rc.left,
-                frame_rc.top,
-                (frame_rc.right - frame_rc.left).max(1) as u32,
-                (frame_rc.bottom - frame_rc.top).max(1) as u32,
-            )
+        let (fx, fy, cw, ch) = match self.custom_frame_rect {
+            Some(rc) if rc.right > rc.left && rc.bottom > rc.top => {
+                self.frame_inset_x = 0;
+                self.frame_inset_y = 0;
+                (
+                    rc.left,
+                    rc.top,
+                    (rc.right - rc.left).max(1) as u32,
+                    (rc.bottom - rc.top).max(1) as u32,
+                )
+            }
+            _ if caller_is_pm_v2 => {
+                let fx = win_origin.0 + self.frame_inset_x;
+                let fy = win_origin.1 + self.frame_inset_y;
+                let cw = (win_size.0 - self.frame_inset_x * 2).max(1) as u32;
+                let ch = (win_size.1 - self.frame_inset_x - self.frame_inset_y).max(1) as u32;
+                (fx, fy, cw, ch)
+            }
+            _ => {
+                let is_taskbar = matches!(
+                    self.transparency_mode,
+                    TargetTransparencyMode::TaskbarTransparentGradient
+                        | TargetTransparencyMode::FlyoutAlpha
+                        | TargetTransparencyMode::ExternalComposited
+                );
+                let (frame_rc, inset_x, inset_y) =
+                    query_visible_frame_and_insets(self.hwnd, is_taskbar);
+                self.frame_inset_x = inset_x;
+                self.frame_inset_y = inset_y;
+                (
+                    frame_rc.left,
+                    frame_rc.top,
+                    (frame_rc.right - frame_rc.left).max(1) as u32,
+                    (frame_rc.bottom - frame_rc.top).max(1) as u32,
+                )
+            }
         };
         self.last_frame_origin = (fx, fy);
         self.client_size = (cw, ch);
 
-        let needs_z = !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd);
+        let needs_z = if self.cross_band_topmost {
+            // SAFETY: Checking topmost flag for cross-band backdrop window.
+            unsafe {
+                (GetWindowLongPtrW(self.backdrop_hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize))
+                    == 0
+            }
+        } else {
+            !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd)
+        };
+        let insert_after = if self.cross_band_topmost {
+            HWND_TOPMOST
+        } else {
+            self.hwnd
+        };
         // SAFETY: Moving and resizing companion `backdrop_hwnd` in lockstep with `self.hwnd`.
         unsafe {
             if needs_z {
                 let _ = SetWindowPos(
                     self.backdrop_hwnd,
-                    self.hwnd,
+                    insert_after,
                     fx,
                     fy,
                     cw as i32,
@@ -752,26 +1016,47 @@ impl GlassSurface {
     ) -> Result<(), GlassError> {
         let caller_is_pm_v2 = is_thread_per_monitor_v2();
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let (fx, fy) = if caller_is_pm_v2 {
-            (
+        let (fx, fy) = match self.custom_frame_rect {
+            Some(rc) if rc.right > rc.left && rc.bottom > rc.top => (rc.left, rc.top),
+            _ if caller_is_pm_v2 => (
                 window_origin.0 + self.frame_inset_x,
                 window_origin.1 + self.frame_inset_y,
-            )
-        } else {
-            let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
-            let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
-            self.frame_inset_x = inset_x;
-            self.frame_inset_y = inset_y;
-            (frame_rc.left, frame_rc.top)
+            ),
+            _ => {
+                let is_taskbar = matches!(
+                    self.transparency_mode,
+                    TargetTransparencyMode::TaskbarTransparentGradient
+                        | TargetTransparencyMode::FlyoutAlpha
+                        | TargetTransparencyMode::ExternalComposited
+                );
+                let (frame_rc, inset_x, inset_y) =
+                    query_visible_frame_and_insets(self.hwnd, is_taskbar);
+                self.frame_inset_x = inset_x;
+                self.frame_inset_y = inset_y;
+                (frame_rc.left, frame_rc.top)
+            }
         };
         self.last_frame_origin = (fx, fy);
-        let needs_z = !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd);
+        let needs_z = if self.cross_band_topmost {
+            // SAFETY: Checking topmost flag for cross-band backdrop window.
+            unsafe {
+                (GetWindowLongPtrW(self.backdrop_hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize))
+                    == 0
+            }
+        } else {
+            !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd)
+        };
+        let insert_after = if self.cross_band_topmost {
+            HWND_TOPMOST
+        } else {
+            self.hwnd
+        };
         // SAFETY: Moving companion `backdrop_hwnd` and restoring its Z-order immediately behind `self.hwnd` if needed.
         unsafe {
             if needs_z {
                 let _ = SetWindowPos(
                     self.backdrop_hwnd,
-                    self.hwnd,
+                    insert_after,
                     fx,
                     fy,
                     0,
@@ -799,19 +1084,24 @@ impl GlassSurface {
         if self.hwnd.0.is_null() || self.backdrop_hwnd.0.is_null() {
             return Ok(());
         }
-        // SAFETY: Checking visibility of `self.hwnd` and `self.backdrop_hwnd`.
-        let is_visible =
-            unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        if !is_visible {
-            // SAFETY: Hiding companion backdrop when target window is hidden or minimized.
+        if !is_target_render_visible(self.hwnd, self.transparency_mode) {
+            // SAFETY: Hiding companion backdrop when target window is hidden, minimized, or cloaked.
             unsafe {
                 let _ = ShowWindow(self.backdrop_hwnd, SW_HIDE);
             }
             return Ok(());
         }
 
-        let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
-        let (frame_rc, _, _) = query_visible_frame_and_insets(self.hwnd, is_taskbar);
+        let is_taskbar = matches!(
+            self.transparency_mode,
+            TargetTransparencyMode::TaskbarTransparentGradient
+                | TargetTransparencyMode::FlyoutAlpha
+                | TargetTransparencyMode::ExternalComposited
+        );
+        let (frame_rc, _, _) = match self.custom_frame_rect {
+            Some(rc) if rc.right > rc.left && rc.bottom > rc.top => (rc, 0, 0),
+            _ => query_visible_frame_and_insets(self.hwnd, is_taskbar),
+        };
         let fw = (frame_rc.right - frame_rc.left).max(1) as u32;
         let fh = (frame_rc.bottom - frame_rc.top).max(1) as u32;
         // SAFETY: Querying per-window DPI for `self.hwnd` to detect cross-monitor DPI changes.
@@ -838,13 +1128,22 @@ impl GlassSurface {
             let b_vis = IsWindowVisible(self.backdrop_hwnd).as_bool();
             (t_top, b_top, b_vis)
         };
-        let needs_z = (target_topmost != backdrop_topmost)
-            || !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd)
-            || !backdrop_vis;
+        let needs_z = if self.cross_band_topmost {
+            !backdrop_topmost || !backdrop_vis
+        } else {
+            (target_topmost != backdrop_topmost)
+                || !is_backdrop_directly_behind(self.hwnd, self.backdrop_hwnd)
+                || !backdrop_vis
+        };
         if needs_z {
+            let insert_after = if self.cross_band_topmost {
+                HWND_TOPMOST
+            } else {
+                self.hwnd
+            };
             // SAFETY: Pulling companion `backdrop_hwnd` into the matching topmost band and directly behind `self.hwnd`.
             unsafe {
-                if target_topmost && !backdrop_topmost {
+                if (target_topmost || self.cross_band_topmost) && !backdrop_topmost {
                     let _ = SetWindowPos(
                         self.backdrop_hwnd,
                         HWND_TOPMOST,
@@ -857,7 +1156,7 @@ impl GlassSurface {
                 }
                 let _ = SetWindowPos(
                     self.backdrop_hwnd,
-                    self.hwnd,
+                    insert_after,
                     0,
                     0,
                     0,
@@ -871,7 +1170,7 @@ impl GlassSurface {
                 );
             }
         }
-        self.provider.sync_geometry(
+        let dirty = self.provider.sync_geometry(
             ctx,
             self.backdrop_hwnd,
             self.last_frame_origin,
@@ -879,7 +1178,10 @@ impl GlassSurface {
             true,
             false,
         )?;
-        ctx.commit()
+        if needs_z || dirty {
+            ctx.commit()?;
+        }
+        Ok(())
     }
 
     pub fn sync_window_geometry(
@@ -924,10 +1226,13 @@ impl GlassSurface {
         }
         if !self.hwnd.0.is_null() {
             match self.transparency_mode {
-                TargetTransparencyMode::BlurBehindAlpha => disable_target_per_pixel_alpha(self.hwnd),
-                TargetTransparencyMode::TaskbarTransparentGradient => {
-                    restore_taskbar_native_accent(self.hwnd)
+                TargetTransparencyMode::BlurBehindAlpha | TargetTransparencyMode::FlyoutAlpha => {
+                    disable_target_per_pixel_alpha(self.hwnd);
                 }
+                TargetTransparencyMode::TaskbarTransparentGradient => {
+                    restore_taskbar_native_accent(self.hwnd);
+                }
+                TargetTransparencyMode::ExternalComposited => {}
             }
             self.hwnd = HWND::default();
         }
@@ -950,6 +1255,15 @@ impl GlassSurface {
         let _ = ctx.commit();
     }
 
+    pub fn hide_backdrop(&self) {
+        if !self.backdrop_hwnd.0.is_null() {
+            // SAFETY: Hiding companion backdrop host window when target flyout/window closes.
+            unsafe {
+                let _ = ShowWindow(self.backdrop_hwnd, SW_HIDE);
+            }
+        }
+    }
+
     fn sync_window_geometry_no_commit(
         &mut self,
         ctx: &GlassGraphicsContext,
@@ -957,10 +1271,19 @@ impl GlassSurface {
         refresh_z_order: bool,
         refresh_monitors: bool,
     ) -> Result<(), GlassError> {
-        // SAFETY: Checking whether `hwnd` is visible and not minimized before showing companion backdrop.
-        let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-        if !is_visible {
-            // SAFETY: Hiding companion backdrop when target window is hidden or minimized.
+        self.sync_window_geometry_no_commit_opt(ctx, hwnd, refresh_z_order, refresh_monitors, true)
+    }
+
+    fn sync_window_geometry_no_commit_opt(
+        &mut self,
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        refresh_z_order: bool,
+        refresh_monitors: bool,
+        show_backdrop: bool,
+    ) -> Result<(), GlassError> {
+        if !is_target_render_visible(hwnd, self.transparency_mode) {
+            // SAFETY: Hiding companion backdrop when target window is hidden, minimized, or cloaked.
             unsafe {
                 let _ = ShowWindow(self.backdrop_hwnd, SW_HIDE);
             }
@@ -968,8 +1291,16 @@ impl GlassSurface {
         }
 
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let is_taskbar = self.transparency_mode == TargetTransparencyMode::TaskbarTransparentGradient;
-        let (frame_rc, inset_x, inset_y) = query_visible_frame_and_insets(hwnd, is_taskbar);
+        let is_taskbar = matches!(
+            self.transparency_mode,
+            TargetTransparencyMode::TaskbarTransparentGradient
+                | TargetTransparencyMode::FlyoutAlpha
+                | TargetTransparencyMode::ExternalComposited
+        );
+        let (frame_rc, inset_x, inset_y) = match self.custom_frame_rect {
+            Some(rc) if rc.right > rc.left && rc.bottom > rc.top => (rc, 0, 0),
+            _ => query_visible_frame_and_insets(hwnd, is_taskbar),
+        };
         self.frame_inset_x = inset_x;
         self.frame_inset_y = inset_y;
         self.last_frame_origin = (frame_rc.left, frame_rc.top);
@@ -983,20 +1314,29 @@ impl GlassSurface {
         let ch = (frame_rc.bottom - frame_rc.top).max(1) as u32;
         self.client_size = (cw, ch);
 
+        let mut swp_flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING;
+        if show_backdrop {
+            swp_flags |= SWP_SHOWWINDOW;
+        }
+        let insert_after = if self.cross_band_topmost {
+            HWND_TOPMOST
+        } else {
+            hwnd
+        };
         // SAFETY: Positioning companion `backdrop_hwnd` directly beneath `hwnd` at visible DWM frame bounds.
         unsafe {
             let _ = SetWindowPos(
                 self.backdrop_hwnd,
-                hwnd,
+                insert_after,
                 frame_rc.left,
                 frame_rc.top,
                 cw as i32,
                 ch as i32,
-                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING | SWP_SHOWWINDOW,
+                swp_flags,
             );
         }
 
-        self.provider.sync_geometry(
+        let _ = self.provider.sync_geometry(
             ctx,
             self.backdrop_hwnd,
             (frame_rc.left, frame_rc.top),

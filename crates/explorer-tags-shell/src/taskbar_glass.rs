@@ -8,7 +8,7 @@ use explorer_glass_core::{
     enable_taskbar_transparent_accent, GlassGraphicsContext, GlassSurface, HighlightEdge,
     TaskbarVisualState,
 };
-use explorer_tags_core::{detect_system_theme, TagsStore};
+use explorer_tags_core::TagsStore;
 use minhook::MinHook;
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -64,6 +64,31 @@ static ORIG_SET_WCA: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_TASKBAR_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SUBCLASSED_TASKBAR_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static TB_SYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
+const TB_QUEUED_REFRESH: usize = 1;
+static TB_PENDING: OnceLock<Mutex<HashMap<isize, Refresh>>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refresh {
+    Geometry,
+    State,
+}
+
+fn pending_refreshes() -> &'static Mutex<HashMap<isize, Refresh>> {
+    TB_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Keep at most one posted message per monitor. A later move must never downgrade
+// a pending foreground/state change.
+fn queue_refresh(pending: &mut HashMap<isize, Refresh>, key: isize, kind: Refresh) -> bool {
+    if let Some(old) = pending.get_mut(&key) {
+        if kind == Refresh::State {
+            *old = kind;
+        }
+        return false;
+    }
+    pending.insert(key, kind);
+    true
+}
 static TB_DIAG_SNAPSHOTS: OnceLock<Mutex<HashMap<isize, String>>> = OnceLock::new();
 
 thread_local! {
@@ -316,7 +341,7 @@ unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
-unsafe fn get_process_basename_for_hwnd(hwnd: HWND) -> Option<String> {
+pub(crate) unsafe fn get_process_basename_for_hwnd(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
@@ -470,6 +495,9 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
 
     if !active {
         let _ = KillTimer(hwnd, TB_STATE_TIMER_ID);
+        if let Ok(mut pending) = pending_refreshes().lock() {
+            pending.remove(&key);
+        }
         if let Ok(mut set) = active_taskbars_lock().lock() {
             set.remove(&key);
         }
@@ -497,7 +525,7 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
     }
 
     let payload = current_glass_payload();
-    let is_dark = detect_system_theme("auto").is_dark;
+    let is_dark = crate::explorer_glass::cached_is_dark();
     let (detected_state, edge) = evaluate_taskbar_state(hwnd);
     let tb_state = payload
         .preview_taskbar_state
@@ -571,9 +599,6 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                     }
                 });
             } else {
-                IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
-                enable_taskbar_transparent_accent(hwnd);
-                IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
                 TB_SURFACES.with(|map_cell| {
                     if let Ok(mut map) = map_cell.try_borrow_mut() {
                         if let Some(surf) = map.get_mut(&key) {
@@ -612,7 +637,7 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                     if let Ok(mut set) = active_taskbars_lock().lock() {
                         set.insert(key);
                     }
-                    let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 150, None);
+                    let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 1500, None);
                     let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
                 }
                 Err(err) => {
@@ -646,7 +671,20 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
         || {
             let key = hwnd.0 as isize;
             if umsg == tb_sync_msg_id() {
-                sync_taskbar_on_ui_thread(hwnd, true);
+                if wparam.0 == TB_QUEUED_REFRESH {
+                    let request = pending_refreshes().lock().ok().and_then(|mut p| p.remove(&key));
+                    match request {
+                        Some(Refresh::Geometry) => with_tb_surface_mut(key, |ctx, surf| {
+                            // Moving a window changes the shared visual's coordinates.
+                            // Skip profile detection, accent changes and style animation.
+                            let _ = surf.ensure_z_order(ctx);
+                        }),
+                        Some(Refresh::State) => sync_taskbar_on_ui_thread(hwnd, false),
+                        None => {}
+                    }
+                } else {
+                    sync_taskbar_on_ui_thread(hwnd, true);
+                }
                 return LRESULT(0);
             }
 
@@ -733,6 +771,9 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
                 sync_taskbar_on_ui_thread(hwnd, true);
             } else if umsg == WM_NCDESTROY {
                 let _ = KillTimer(hwnd, TB_STATE_TIMER_ID);
+                if let Ok(mut pending) = pending_refreshes().lock() {
+                    pending.remove(&key);
+                }
                 let removed = TB_SURFACES
                     .with(|map| map.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
                 let _ = TB_APPLIED_STATE
@@ -852,6 +893,40 @@ unsafe extern "system" fn enum_sync_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> 
     BOOL(1)
 }
 
+pub fn post_taskbar_state_refresh() {
+    post_taskbar_refresh(Refresh::State);
+}
+
+pub fn post_taskbar_geometry_refresh() {
+    post_taskbar_refresh(Refresh::Geometry);
+}
+
+fn post_taskbar_refresh(kind: Refresh) {
+    if !is_taskbar_glass_active() {
+        return;
+    }
+    let msg = tb_sync_msg_id();
+    let hwnds: Vec<isize> = active_taskbars_lock()
+        .lock()
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut c_void);
+        let Ok(mut pending) = pending_refreshes().lock() else { return };
+        if !queue_refresh(&mut pending, raw, kind) {
+            continue;
+        }
+        // SAFETY: Asynchronous post to an active taskbar. On failure allow the next event to retry.
+        if unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd, msg, WPARAM(TB_QUEUED_REFRESH), LPARAM(0),
+            )
+        }.is_err() {
+            pending.remove(&raw);
+        }
+    }
+}
+
 pub fn sync_all_taskbar_windows(force_sync: bool) {
     unsafe {
         if let Ok(mut set) = active_taskbars_lock().lock() {
@@ -882,18 +957,30 @@ unsafe extern "system" fn set_wca_hook(
     guard_hook(
         "SetWindowCompositionAttribute",
         || {
-            if !IN_TASKBAR_ACCENT_OP.with(|f| f.get())
-                && is_hwnd_active_glass_taskbar(hwnd)
+            let protect_tb = !IN_TASKBAR_ACCENT_OP.with(|f| f.get())
+                && is_hwnd_active_glass_taskbar(hwnd);
+            let protect_ov = !crate::tray_overflow_glass::in_overflow_accent_op()
+                && crate::tray_overflow_glass::is_hwnd_active_overflow(hwnd);
+            if (protect_tb || protect_ov)
                 && !p_data.is_null()
                 && (*p_data).attrib == WCA_ACCENT_POLICY
                 && !(*p_data).pv_data.is_null()
                 && (*p_data).cb_data >= std::mem::size_of::<AccentPolicy>()
             {
-                let mut policy = AccentPolicy {
-                    accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
-                    accent_flags: 2,
-                    gradient_color: 0,
-                    animation_id: 0,
+                let mut policy = if protect_tb {
+                    AccentPolicy {
+                        accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+                        accent_flags: 2,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    }
+                } else {
+                    AccentPolicy {
+                        accent_state: 0, // ACCENT_DISABLED: keep per-pixel alpha active on NotifyIconOverflowWindow
+                        accent_flags: 0,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    }
                 };
                 let mut local_data = WindowCompositionAttribData {
                     attrib: WCA_ACCENT_POLICY,
@@ -999,6 +1086,19 @@ mod tests {
             ),
             HighlightEdge::Top
         );
+    }
+
+    #[test]
+    fn movement_coalesces_per_monitor_without_dropping_state_changes() {
+        let mut pending = HashMap::new();
+        assert!(queue_refresh(&mut pending, 1, Refresh::Geometry));
+        assert!(!queue_refresh(&mut pending, 1, Refresh::Geometry));
+        assert!(queue_refresh(&mut pending, 2, Refresh::Geometry));
+        assert!(!queue_refresh(&mut pending, 1, Refresh::State));
+        assert!(!queue_refresh(&mut pending, 1, Refresh::Geometry));
+        assert_eq!(pending.remove(&1), Some(Refresh::State));
+        assert_eq!(pending.remove(&2), Some(Refresh::Geometry));
+        assert!(queue_refresh(&mut pending, 1, Refresh::Geometry));
     }
 
     #[test]

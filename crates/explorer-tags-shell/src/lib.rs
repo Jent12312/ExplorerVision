@@ -15,6 +15,8 @@ pub mod scrollbar_glass;
 pub mod tag_overlay_store;
 pub mod taskbar_glass;
 pub mod titlebar_glass;
+pub mod tray_overflow_glass;
+pub mod uwp_shell_glass;
 pub mod visual_hooks;
 
 pub use explorer_hooks::ExplorerTagsStartHooks;

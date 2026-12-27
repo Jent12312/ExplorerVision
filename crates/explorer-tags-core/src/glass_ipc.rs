@@ -9,7 +9,9 @@ use explorer_glass_core::GlassConfig;
 use explorer_glass_dwm::DwmBackendCapability;
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
@@ -25,6 +27,385 @@ pub const GLASS_CONFIG_FILE: &str = "glass_config.json";
 pub const GLASS_SHM_NAME: &str = "Local\\ExplorerGlassConfigV1";
 pub const GLASS_EVENT_NAME: &str = "Local\\ExplorerGlassConfigChanged";
 pub const GLASS_SHM_CAPACITY: usize = 65_536;
+
+pub const GLASS_UWP_SHM_NAME: &str = "Local\\ExplorerTagsGlassUwpShm_v2";
+pub const GLASS_UWP_CONFIG_HEADER_BYTES: usize = 64;
+pub const GLASS_UWP_SHM_MAGIC: u32 = 0x3155_4745; // "EGU1"
+pub const GLASS_UWP_SHM_VERSION: u32 = 2;
+// Keep the v2 mapping size and report offsets for existing tray installations.
+pub const GLASS_UWP_SHM_TOTAL_BYTES: usize = 512 * 1024;
+pub const GLASS_UWP_TARGET_START: u32 = 1;
+pub const GLASS_UWP_TARGET_SEARCH: u32 = 2;
+
+/// 48-byte seqlock-protected surface geometry report written by `ExplorerGlassUwp.dll`
+/// and read by `explorer.exe` to position companion `#163/#164` backdrops.
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlassUwpSurfaceReport {
+    pub seq: u64,
+    pub core_hwnd: u64,
+    pub pid: u32,
+    pub visible: u32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub _pad: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassUwpSurfaceReport>() == 48);
+
+/// Binary 256-byte shared-memory config mirrored byte-for-byte with `uwp_shared.h`.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct GlassUwpSharedConfig {
+    pub magic: u32,
+    pub version: u32,
+    pub seq: u64,
+    pub enabled_global: u8,
+    pub enabled_start: u8,
+    pub enabled_search: u8,
+    pub kill_switch: u8,
+    pub is_dark: u8,
+    pub noise_pattern: u8,
+    pub highlight_enabled: u8,
+    pub dwm_use_unit_scale: u8,
+    pub dwm_update_flags: u32,
+    pub blur_radius: f32,
+    pub saturation: f32,
+    pub noise_intensity: f32,
+    pub highlight_opacity: f32,
+    pub corner_radius: f32,
+    pub tint_r: u8,
+    pub tint_g: u8,
+    pub tint_b: u8,
+    pub _pad0: u8,
+    pub tint_opacity: f32,
+    pub _hdr_pad: [u8; 8],
+    pub start_report: GlassUwpSurfaceReport,
+    pub search_report: GlassUwpSurfaceReport,
+    pub _legacy: [u8; 64],
+    pub start_backdrop: u64,
+    pub search_backdrop: u64,
+    pub _reserved: [u8; 16],
+}
+
+const _: () = assert!(std::mem::size_of::<GlassUwpSharedConfig>() == 256);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlassUwpInitParams {
+    pub shm_handle: u64,
+    pub event_handle: u64,
+    pub target_kind: u32,
+    pub _pad: u32,
+}
+
+impl GlassUwpSharedConfig {
+    pub fn from_payload(payload: &GlassLivePayload, is_dark: bool, seq: u64) -> Self {
+        let cfg = payload.config.clamped();
+        let tint = if is_dark { cfg.dark_tint } else { cfg.light_tint };
+        let noise_pat = match cfg.noise_pattern {
+            explorer_glass_core::NoisePattern::FineSand => 0,
+            explorer_glass_core::NoisePattern::CoarseMatte => 1,
+            explorer_glass_core::NoisePattern::RoughFrost => 2,
+        };
+        let (dwm_flags, dwm_unit) = match payload.capability {
+            DwmBackendCapability::Win10SharedVisual {
+                update_flags,
+                use_unit_scale,
+            } => (update_flags, u8::from(use_unit_scale)),
+            _ => (u32::MAX, 0),
+        };
+        Self {
+            magic: GLASS_UWP_SHM_MAGIC,
+            version: GLASS_UWP_SHM_VERSION,
+            seq,
+            enabled_global: u8::from(cfg.mode == explorer_glass_core::ExplorerBackdropMode::Glass),
+            enabled_start: u8::from(cfg.shell_surfaces.start_menu),
+            enabled_search: u8::from(cfg.shell_surfaces.search),
+            kill_switch: u8::from(payload.kill_switch),
+            is_dark: u8::from(is_dark),
+            noise_pattern: noise_pat,
+            highlight_enabled: u8::from(cfg.highlight_enabled),
+            dwm_use_unit_scale: dwm_unit,
+            dwm_update_flags: dwm_flags,
+            blur_radius: cfg.blur_radius,
+            saturation: cfg.saturation,
+            noise_intensity: cfg.noise_intensity,
+            highlight_opacity: cfg.highlight_opacity,
+            corner_radius: cfg.corner_radius,
+            tint_r: tint.r,
+            tint_g: tint.g,
+            tint_b: tint.b,
+            _pad0: 0,
+            tint_opacity: tint.opacity,
+            _hdr_pad: [0u8; 8],
+            start_report: GlassUwpSurfaceReport::default(),
+            search_report: GlassUwpSurfaceReport::default(),
+            _legacy: [0; 64],
+            start_backdrop: 0,
+            search_backdrop: 0,
+            _reserved: [0; 16],
+        }
+    }
+}
+
+struct UwpShmPublisher {
+    mapping: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    event: HANDLE,
+    rev: u64,
+}
+
+// SAFETY: UwpShmPublisher holds Win32 kernel handles and a mapped memory view synchronized by a Mutex.
+unsafe impl Send for UwpShmPublisher {}
+
+impl UwpShmPublisher {
+    fn create_named() -> std::io::Result<Self> {
+        let cap = GLASS_UWP_SHM_TOTAL_BYTES;
+        let shm_w = to_wide_null(GLASS_UWP_SHM_NAME);
+        // SAFETY: Creating/opening a named pagefile-backed section so `explorer.exe` can read
+        // surface reports by name while `explorer-tags-tray.exe` duplicates the handle into AppContainers.
+        let (mapping, already_exists) = unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                cap as u32,
+                PCWSTR(shm_w.as_ptr()),
+            )
+            .map_err(|e| std::io::Error::other(format!("UWP CreateFileMappingW failed: {e}")))?;
+            let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+            (h, existed)
+        };
+
+        // SAFETY: mapping is a valid HANDLE returned by CreateFileMappingW.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, cap) };
+        if view.Value.is_null() {
+            // SAFETY: Close mapping handle on error.
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+
+        if !already_exists {
+            // SAFETY: Newly created 256-byte section is exclusively zero-initialized before first publish.
+            unsafe {
+                std::ptr::write_bytes(view.Value as *mut u8, 0, cap);
+            }
+        }
+
+        // SAFETY: Creating an unnamed auto-reset event (duplicated directly into AppContainer PIDs).
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map_err(|e| {
+            // SAFETY: Clean up view and mapping on error.
+            unsafe {
+                let _ = UnmapViewOfFile(view);
+                let _ = CloseHandle(mapping);
+            }
+            std::io::Error::other(format!("UWP CreateEventW failed: {e}"))
+        })?;
+
+        Ok(Self {
+            mapping,
+            view,
+            event,
+            rev: 0,
+        })
+    }
+
+    fn publish(&mut self, payload: &GlassLivePayload, is_dark: bool) {
+        self.rev = self.rev.saturating_add(1);
+        let odd_seq = self.rev.saturating_mul(2).saturating_sub(1);
+        let even_seq = self.rev.saturating_mul(2);
+        let snap = GlassUwpSharedConfig::from_payload(payload, is_dark, odd_seq);
+
+        // SAFETY: `view.Value` points to at least 256 writable bytes; offset 8 is 8-byte aligned.
+        // Only the 64-byte config header is written so UWP surface report slots (`64..160`) stay untouched.
+        unsafe {
+            let base = self.view.Value as *mut u8;
+            let seq_atomic = &*(base.add(8) as *const AtomicU64);
+            seq_atomic.store(odd_seq, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            std::ptr::copy_nonoverlapping(
+                &snap as *const GlassUwpSharedConfig as *const u8,
+                base,
+                GLASS_UWP_CONFIG_HEADER_BYTES,
+            );
+            std::sync::atomic::fence(Ordering::SeqCst);
+            seq_atomic.store(even_seq, Ordering::Release);
+            let _ = SetEvent(self.event);
+        }
+    }
+}
+
+impl Drop for UwpShmPublisher {
+    fn drop(&mut self) {
+        // SAFETY: view, mapping, and event are valid Win32 handles owned by UwpShmPublisher.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+static UWP_PUBLISHER: OnceLock<Mutex<UwpShmPublisher>> = OnceLock::new();
+
+pub fn publish_uwp_glass_state(payload: &GlassLivePayload, is_dark: bool) {
+    let lock = match UWP_PUBLISHER.get() {
+        Some(l) => l,
+        None => {
+            if let Ok(pub_) = UwpShmPublisher::create_named() {
+                let _ = UWP_PUBLISHER.set(Mutex::new(pub_));
+            }
+            match UWP_PUBLISHER.get() {
+                Some(l) => l,
+                None => return,
+            }
+        }
+    };
+    if let Ok(mut guard) = lock.lock() {
+        guard.publish(payload, is_dark);
+    }
+}
+
+/// Returns raw `(mapping_handle, event_handle)` for `DuplicateHandle` into AppContainer UWP hosts.
+pub fn get_uwp_shm_handles() -> Option<(HANDLE, HANDLE)> {
+    if UWP_PUBLISHER.get().is_none() {
+        if let Ok(pub_) = UwpShmPublisher::create_named() {
+            let _ = UWP_PUBLISHER.set(Mutex::new(pub_));
+        }
+    }
+    let lock = UWP_PUBLISHER.get()?;
+    let guard = lock.lock().ok()?;
+    Some((guard.mapping, guard.event))
+}
+
+struct UwpShmReader {
+    mapping: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    writable: bool,
+}
+
+// SAFETY: UwpShmReader holds a mapping handle and 512 KB view synchronized by a Mutex.
+unsafe impl Send for UwpShmReader {}
+
+impl Drop for UwpShmReader {
+    fn drop(&mut self) {
+        // SAFETY: view and mapping are valid Win32 handles owned by UwpShmReader.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
+        }
+    }
+}
+
+static UWP_READER: OnceLock<Mutex<Option<UwpShmReader>>> = OnceLock::new();
+
+fn ensure_uwp_reader(guard: &mut Option<UwpShmReader>) -> Option<&UwpShmReader> {
+    if guard.is_none() {
+        let shm_w = to_wide_null(GLASS_UWP_SHM_NAME);
+        // SAFETY: Opening existing named 512 KB shared-memory section with read-write access
+        // (falling back to read-only if restricted) and mapping its view.
+        unsafe {
+            let (mapping, writable) =
+                match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(shm_w.as_ptr())) {
+                    Ok(h) => (h, true),
+                    Err(_) => {
+                        let Ok(h) = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(shm_w.as_ptr()))
+                        else {
+                            return None;
+                        };
+                        (h, false)
+                    }
+                };
+            let access = if writable {
+                FILE_MAP_ALL_ACCESS
+            } else {
+                FILE_MAP_READ
+            };
+            let view = MapViewOfFile(mapping, access, 0, 0, GLASS_UWP_SHM_TOTAL_BYTES);
+            if view.Value.is_null() {
+                let _ = CloseHandle(mapping);
+                return None;
+            }
+            *guard = Some(UwpShmReader {
+                mapping,
+                view,
+                writable,
+            });
+        }
+    }
+    guard.as_ref()
+}
+
+fn read_report_seqlock(ptr: *const GlassUwpSurfaceReport) -> GlassUwpSurfaceReport {
+    // SAFETY: `ptr` points to a 48-byte report slot inside the mapped 512 KB SHM view;
+    // offset 0 of each slot (`64`, `112`) is 8-byte aligned for atomic `seq` loads.
+    unsafe {
+        let base = ptr as *const u8;
+        let seq_atomic = &*(base as *const AtomicU64);
+        for _ in 0..6 {
+            let s1 = seq_atomic.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let tmp = std::ptr::read_unaligned(ptr);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = seq_atomic.load(Ordering::Acquire);
+            if s1 == s2 {
+                return tmp;
+            }
+        }
+        GlassUwpSurfaceReport::default()
+    }
+}
+
+/// Reads `(start_report, search_report)` from the named UWP glass shared-memory mapping.
+pub fn read_uwp_surface_reports() -> Option<(GlassUwpSurfaceReport, GlassUwpSurfaceReport)> {
+    let lock = UWP_READER.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    let reader = ensure_uwp_reader(&mut guard)?;
+    // SAFETY: `reader.view.Value` is a valid 512 KB mapped view; report slots lie at offsets 64 and 112.
+    let (start_rep, search_rep) = unsafe {
+        let base = reader.view.Value as *const u8;
+        let start_ptr = base.add(GLASS_UWP_CONFIG_HEADER_BYTES) as *const GlassUwpSurfaceReport;
+        let search_ptr = start_ptr.add(1);
+        (
+            read_report_seqlock(start_ptr),
+            read_report_seqlock(search_ptr),
+        )
+    };
+    Some((start_rep, search_rep))
+}
+
+/// Report the actual visible companion HWND. XAML keeps its own background
+/// until the first composited frame is ready. Only the event thread writes here.
+pub fn publish_uwp_backdrops(start: u64, search: u64) -> (bool, bool) {
+    let Some(mut guard) = UWP_READER.get().and_then(|lock| lock.lock().ok()) else {
+        return (false, false);
+    };
+    let Some(reader) = guard.as_mut().filter(|r| r.writable) else {
+        return (false, false);
+    };
+    let update = |offset: usize, hwnd: u64| {
+        // SAFETY: Both offsets are 8-byte aligned, inside the writable v2 header.
+        let slot = unsafe { &*((reader.view.Value as *const u8).add(offset) as *const AtomicU64) };
+        if slot.load(Ordering::Acquire) == hwnd {
+            return false;
+        }
+        slot.store(hwnd, Ordering::Release);
+        true
+    };
+    (
+        update(std::mem::offset_of!(GlassUwpSharedConfig, start_backdrop), start),
+        update(std::mem::offset_of!(GlassUwpSharedConfig, search_backdrop), search),
+    )
+}
 
 const GLASS_SHM_MAGIC: u32 = 0x474C_5331; // "GLS1"
 const GLASS_SHM_VERSION: u32 = 1;
@@ -240,6 +621,8 @@ pub fn publish_glass_state_on(
 }
 
 pub fn publish_glass_state(payload: &GlassLivePayload) -> std::io::Result<u64> {
+    let is_dark = crate::theme::detect_system_theme("auto").is_dark;
+    publish_uwp_glass_state(payload, is_dark);
     publish_glass_state_on(GLASS_SHM_NAME, GLASS_EVENT_NAME, payload)
 }
 
@@ -406,5 +789,32 @@ mod tests {
         let roundtrip: GlassLivePayload =
             serde_json::from_str(&serialized).expect("decode preview");
         assert_eq!(roundtrip.preview_taskbar_state, Some(2));
+    }
+
+    #[test]
+    fn test_uwp_shared_config_layout_and_roundtrip() {
+        assert_eq!(std::mem::size_of::<GlassUwpSurfaceReport>(), 48);
+        assert_eq!(std::mem::size_of::<GlassUwpSharedConfig>(), 256);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, start_report), 64);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, search_report), 112);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, start_backdrop), 224);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, search_backdrop), 232);
+        let mut payload = GlassLivePayload::default();
+        payload.config.mode = ExplorerBackdropMode::Glass;
+        payload.config.blur_radius = 32.0;
+        payload.config.shell_surfaces.start_menu = true;
+        payload.config.shell_surfaces.search = false;
+        let cfg = GlassUwpSharedConfig::from_payload(&payload, true, 4);
+        let magic = cfg.magic;
+        let ver = cfg.version;
+        let seq = cfg.seq;
+        let blur = cfg.blur_radius;
+        assert_eq!(magic, GLASS_UWP_SHM_MAGIC);
+        assert_eq!(ver, GLASS_UWP_SHM_VERSION);
+        assert_eq!(seq, 4);
+        assert_eq!(cfg.enabled_global, 1);
+        assert_eq!(cfg.enabled_start, 1);
+        assert_eq!(cfg.enabled_search, 0);
+        assert_eq!(blur, 32.0);
     }
 }
