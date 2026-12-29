@@ -27,13 +27,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::explorer_glass::{
-    cached_is_dark, current_glass_config, current_glass_payload, is_glass_mode_active,
+    cached_is_dark, current_glass_config, current_glass_payload, existing_shared_glass_ctx,
+    handle_glass_error, is_glass_mode_active, is_immersive_color_set_lparam, refresh_cached_theme,
+    shared_glass_ctx, should_refresh_wallpaper_on_settingchange, trim_shared_glass_ctx,
 };
 use crate::safety::guard_hook;
 
 const OVERFLOW_SUBCLASS_ID: usize = 0x4547_4F56; // "EGOV"
 const OVERFLOW_CHILD_SUBCLASS_ID: usize = 0x4547_4F43; // "EGOC"
 const OV_VIS_TIMER_ID: usize = 0x4547_4F54; // "EGOT"
+const OV_IDLE_TEARDOWN_TIMER_ID: usize = 0x4547_4F49; // "EGOI"
 
 static ACTIVE_OVERFLOW_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SUBCLASSED_OVERFLOW_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
@@ -126,13 +129,16 @@ unsafe fn write_overflow_diag(hwnd: HWND, attach_status: &str, backdrop_hwnd: HW
 }
 
 thread_local! {
-    static OV_GFX_CTX: RefCell<Option<GlassGraphicsContext>> = const { RefCell::new(None) };
     static OV_SURFACES: RefCell<HashMap<isize, GlassSurface>> = RefCell::new(HashMap::new());
     static OV_APPLIED_STATE: RefCell<HashMap<isize, (u64, bool)>> = RefCell::new(HashMap::new());
     static OV_CHILD_SUBCLASSES: RefCell<HashMap<isize, HashSet<isize>>> = RefCell::new(HashMap::new());
     static IN_OV_OP: Cell<bool> = const { Cell::new(false) };
     static IN_OV_ACCENT_OP: Cell<bool> = const { Cell::new(false) };
     static OVERFLOW_PAINT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn active_overflow_surface_count() -> usize {
+    active_lock().lock().map(|s| s.len()).unwrap_or(0)
 }
 
 struct OverflowPaintGuard;
@@ -398,15 +404,44 @@ unsafe fn is_overflow_really_visible(hwnd: HWND) -> bool {
 }
 
 unsafe fn hide_overflow_backdrop_and_stop_timer(hwnd: HWND, key: isize) {
+    let mut had_surface = false;
     OV_SURFACES.with(|m| {
         if let Ok(map) = m.try_borrow() {
             if let Some(surf) = map.get(&key) {
                 surf.hide_backdrop();
+                had_surface = true;
             }
         }
     });
     if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
         let _ = KillTimer(hwnd, OV_VIS_TIMER_ID);
+        if had_surface {
+            let _ = SetTimer(hwnd, OV_IDLE_TEARDOWN_TIMER_ID, 8000, None);
+        }
+    }
+}
+
+unsafe fn teardown_idle_overflow_surface(hwnd: HWND, key: isize) {
+    let _ = KillTimer(hwnd, OV_IDLE_TEARDOWN_TIMER_ID);
+    if is_overflow_really_visible(hwnd) {
+        return;
+    }
+    let removed =
+        OV_SURFACES.with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
+    let _ = OV_APPLIED_STATE
+        .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
+    if let Ok(mut set) = active_lock().lock() {
+        set.remove(&key);
+    }
+    if let Some(mut surf) = removed {
+        IN_OV_ACCENT_OP.with(|f| f.set(true));
+        if let Some(ctx) = existing_shared_glass_ctx() {
+            surf.detach(&ctx);
+        } else {
+            surf.mark_target_destroyed();
+        }
+        IN_OV_ACCENT_OP.with(|f| f.set(false));
+        trim_shared_glass_ctx();
     }
 }
 
@@ -419,6 +454,7 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
 
     if !active {
         let _ = KillTimer(hwnd, OV_VIS_TIMER_ID);
+        let _ = KillTimer(hwnd, OV_IDLE_TEARDOWN_TIMER_ID);
         if let Ok(mut set) = active_lock().lock() {
             set.remove(&key);
         }
@@ -429,13 +465,11 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
         if let Some(mut surf) = removed {
             detach_ov_child_subclasses(key);
             IN_OV_ACCENT_OP.with(|f| f.set(true));
-            OV_GFX_CTX.with(|ctx_cell| {
-                if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                    if let Some(ctx) = ctx_ref.as_ref() {
-                        surf.detach(ctx);
-                    }
-                }
-            });
+            if let Some(ctx) = existing_shared_glass_ctx() {
+                surf.detach(&ctx);
+            } else {
+                surf.mark_target_destroyed();
+            }
             IN_OV_ACCENT_OP.with(|f| f.set(false));
             let _ = RedrawWindow(
                 hwnd,
@@ -443,6 +477,7 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
                 None,
                 RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
+            trim_shared_glass_ctx();
         }
         return;
     }
@@ -452,6 +487,7 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
         return;
     }
 
+    let _ = KillTimer(hwnd, OV_IDLE_TEARDOWN_TIMER_ID);
     let payload = current_glass_payload();
     crate::gdi_alpha::ensure_lazy_iat_hooks_installed();
     let is_dark = cached_is_dark();
@@ -459,97 +495,91 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
         .config
         .shell_flyout_surface_style(is_dark, payload.config.corner_radius);
 
-    OV_GFX_CTX.with(|ctx_cell| {
-        if let Ok(mut ctx_mut) = ctx_cell.try_borrow_mut() {
-            if ctx_mut.is_none() {
-                if let Ok(ctx) = GlassGraphicsContext::new() {
-                    *ctx_mut = Some(ctx);
-                }
-            }
-        }
-        let Ok(ctx_ref) = ctx_cell.try_borrow() else {
-            return;
-        };
-        let Some(ctx) = ctx_ref.as_ref() else {
-            return;
-        };
+    let Some(ctx_arc) = shared_glass_ctx() else {
+        return;
+    };
+    let ctx: &GlassGraphicsContext = &ctx_arc;
 
-        let exists = OV_SURFACES.with(|m| {
-            m.try_borrow()
-                .map(|map| map.contains_key(&key))
-                .unwrap_or(false)
-        });
-
-        if exists {
-            let applied =
-                OV_APPLIED_STATE.with(|st| st.try_borrow().ok().and_then(|m| m.get(&key).copied()));
-            let next_key = (payload.revision, is_dark);
-            let mut bd_hwnd = HWND::default();
-            OV_SURFACES.with(|m| {
-                if let Ok(mut map) = m.try_borrow_mut() {
-                    if let Some(surf) = map.get_mut(&key) {
-                        if force_style || applied != Some(next_key) {
-                            IN_OV_ACCENT_OP.with(|f| f.set(true));
-                            enable_target_per_pixel_alpha(hwnd);
-                            IN_OV_ACCENT_OP.with(|f| f.set(false));
-                            let _ = surf.apply_style(ctx, &style, None);
-                            OV_APPLIED_STATE.with(|st| {
-                                if let Ok(mut sm) = st.try_borrow_mut() {
-                                    sm.insert(key, next_key);
-                                }
-                            });
-                        }
-                        let _ = surf.ensure_z_order(ctx);
-                        bd_hwnd = surf.backdrop_hwnd();
-                    }
-                }
-            });
-            attach_ov_child_subclasses(hwnd);
-            if force_style || applied != Some(next_key) {
-                let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
-            }
-            let _ = SetTimer(hwnd, OV_VIS_TIMER_ID, 80, None);
-            write_overflow_diag(hwnd, "synced", bd_hwnd);
-        } else {
-            if let Ok(mut set) = active_lock().lock() {
-                set.insert(key);
-            }
-            IN_OV_ACCENT_OP.with(|f| f.set(true));
-            let attach_res = GlassSurface::attach_flyout(ctx, hwnd, &payload.capability, &style);
-            IN_OV_ACCENT_OP.with(|f| f.set(false));
-            match attach_res {
-                Ok(surf) => {
-                    let bd_hwnd = surf.backdrop_hwnd();
-                    OV_SURFACES.with(|m| {
-                        if let Ok(mut map) = m.try_borrow_mut() {
-                            map.insert(key, surf);
-                        }
-                    });
-                    OV_APPLIED_STATE.with(|st| {
-                        if let Ok(mut sm) = st.try_borrow_mut() {
-                            sm.insert(key, (payload.revision, is_dark));
-                        }
-                    });
-                    attach_ov_child_subclasses(hwnd);
-                    let _ = SetTimer(hwnd, OV_VIS_TIMER_ID, 80, None);
-                    let _ = RedrawWindow(
-                        hwnd,
-                        None,
-                        None,
-                        RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
-                    );
-                    write_overflow_diag(hwnd, "attached", bd_hwnd);
-                }
-                Err(err) => {
-                    if let Ok(mut set) = active_lock().lock() {
-                        set.remove(&key);
-                    }
-                    let status = format!("attach_err:{err:?}");
-                    write_overflow_diag(hwnd, &status, HWND::default());
-                }
-            }
-        }
+    let exists = OV_SURFACES.with(|m| {
+        m.try_borrow()
+            .map(|map| map.contains_key(&key))
+            .unwrap_or(false)
     });
+
+    if exists {
+        let applied =
+            OV_APPLIED_STATE.with(|st| st.try_borrow().ok().and_then(|m| m.get(&key).copied()));
+        let next_key = (payload.revision, is_dark);
+        let mut bd_hwnd = HWND::default();
+        OV_SURFACES.with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                if let Some(surf) = map.get_mut(&key) {
+                    if force_style || applied != Some(next_key) {
+                        IN_OV_ACCENT_OP.with(|f| f.set(true));
+                        enable_target_per_pixel_alpha(hwnd);
+                        IN_OV_ACCENT_OP.with(|f| f.set(false));
+                        if let Err(e) = surf.apply_style(ctx, &style, None) {
+                            handle_glass_error(&e);
+                        }
+                        OV_APPLIED_STATE.with(|st| {
+                            if let Ok(mut sm) = st.try_borrow_mut() {
+                                sm.insert(key, next_key);
+                            }
+                        });
+                    }
+                    if let Err(e) = surf.ensure_z_order(ctx) {
+                        handle_glass_error(&e);
+                    }
+                    bd_hwnd = surf.backdrop_hwnd();
+                }
+            }
+        });
+        attach_ov_child_subclasses(hwnd);
+        if force_style || applied != Some(next_key) {
+            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        let _ = SetTimer(hwnd, OV_VIS_TIMER_ID, 80, None);
+        write_overflow_diag(hwnd, "synced", bd_hwnd);
+    } else {
+        if let Ok(mut set) = active_lock().lock() {
+            set.insert(key);
+        }
+        IN_OV_ACCENT_OP.with(|f| f.set(true));
+        let attach_res = GlassSurface::attach_flyout(ctx, hwnd, &payload.capability, &style);
+        IN_OV_ACCENT_OP.with(|f| f.set(false));
+        match attach_res {
+            Ok(surf) => {
+                let bd_hwnd = surf.backdrop_hwnd();
+                OV_SURFACES.with(|m| {
+                    if let Ok(mut map) = m.try_borrow_mut() {
+                        map.insert(key, surf);
+                    }
+                });
+                OV_APPLIED_STATE.with(|st| {
+                    if let Ok(mut sm) = st.try_borrow_mut() {
+                        sm.insert(key, (payload.revision, is_dark));
+                    }
+                });
+                attach_ov_child_subclasses(hwnd);
+                let _ = SetTimer(hwnd, OV_VIS_TIMER_ID, 80, None);
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    None,
+                    RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+                write_overflow_diag(hwnd, "attached", bd_hwnd);
+            }
+            Err(err) => {
+                handle_glass_error(&err);
+                if let Ok(mut set) = active_lock().lock() {
+                    set.remove(&key);
+                }
+                let status = format!("attach_err:{err:?}");
+                write_overflow_diag(hwnd, &status, HWND::default());
+            }
+        }
+    }
 }
 
 // The parent can repaint after ToolbarWindow32 without WS_CLIPCHILDREN. Exclude its
@@ -655,6 +685,10 @@ unsafe extern "system" fn overflow_glass_subclass_proc(
                 }
                 return LRESULT(0);
             }
+            if umsg == WM_TIMER && wparam.0 == OV_IDLE_TEARDOWN_TIMER_ID {
+                teardown_idle_overflow_surface(hwnd, key);
+                return LRESULT(0);
+            }
             if umsg == WM_ACTIVATE && (wparam.0 & 0xFFFF) == 0 {
                 let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
                 if !is_overflow_really_visible(hwnd) {
@@ -702,7 +736,31 @@ unsafe extern "system" fn overflow_glass_subclass_proc(
                 if is_overflow_really_visible(hwnd) {
                     sync_overflow_on_ui_thread(hwnd, false);
                 }
-            } else if umsg == WM_THEMECHANGED || umsg == WM_SETTINGCHANGE {
+            } else if umsg == WM_SETTINGCHANGE {
+                let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
+                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                if wp_changed {
+                    if let Some(ctx) = existing_shared_glass_ctx() {
+                        OV_SURFACES.with(|m| {
+                            if let Ok(mut map) = m.try_borrow_mut() {
+                                if let Some(surf) = map.get_mut(&key) {
+                                    let _ = surf.refresh_wallpaper(&ctx);
+                                }
+                            }
+                        });
+                    }
+                }
+                if theme_changed {
+                    refresh_cached_theme();
+                    OV_APPLIED_STATE.with(|st| {
+                        if let Ok(mut m) = st.try_borrow_mut() {
+                            m.remove(&key);
+                        }
+                    });
+                    sync_overflow_on_ui_thread(hwnd, true);
+                }
+            } else if umsg == WM_THEMECHANGED {
+                refresh_cached_theme();
                 OV_APPLIED_STATE.with(|st| {
                     if let Ok(mut m) = st.try_borrow_mut() {
                         m.remove(&key);
@@ -711,22 +769,16 @@ unsafe extern "system" fn overflow_glass_subclass_proc(
                 sync_overflow_on_ui_thread(hwnd, true);
             } else if umsg == WM_NCDESTROY {
                 let _ = KillTimer(hwnd, OV_VIS_TIMER_ID);
+                let _ = KillTimer(hwnd, OV_IDLE_TEARDOWN_TIMER_ID);
                 detach_ov_child_subclasses(key);
                 let removed = OV_SURFACES
                     .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
                 let _ = OV_APPLIED_STATE
                     .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
                 if let Some(mut surf) = removed {
-                    let mut detached = false;
-                    OV_GFX_CTX.with(|ctx_cell| {
-                        if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                            if let Some(ctx) = ctx_ref.as_ref() {
-                                surf.detach_on_destroy(ctx);
-                                detached = true;
-                            }
-                        }
-                    });
-                    if !detached {
+                    if let Some(ctx) = existing_shared_glass_ctx() {
+                        surf.detach_on_destroy(&ctx);
+                    } else {
                         surf.mark_target_destroyed();
                     }
                 }

@@ -6,9 +6,9 @@ use minhook::MinHook;
 use windows::core::{w, HRESULT, PCSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, PatBlt, RedrawWindow, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLACKNESS, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RDW_ALLCHILDREN,
-    RDW_INVALIDATE,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, PatBlt, RedrawWindow,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACKNESS, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, RDW_ALLCHILDREN, RDW_INVALIDATE,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -86,8 +86,21 @@ static DARK_CACHE_VAL: AtomicUsize = AtomicUsize::new(1);
 struct ZebraBrushSurface {
     mem_dc: HDC,
     bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
     pixel_ptr: *mut u32,
     last_premul_argb: u32,
+}
+
+impl Default for ZebraBrushSurface {
+    fn default() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            bmp: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            pixel_ptr: std::ptr::null_mut(),
+            last_premul_argb: 0,
+        }
+    }
 }
 
 impl ZebraBrushSurface {
@@ -110,13 +123,21 @@ impl ZebraBrushSurface {
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
             if bmp.0.is_null() || bits.is_null() {
+                if !bmp.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+                let _ = DeleteDC(dc);
                 return None;
             }
-            let _ = SelectObject(dc, HGDIOBJ(bmp.0));
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
             self.mem_dc = dc;
             self.bmp = bmp;
+            self.old_bmp = old;
             self.pixel_ptr = bits as *mut u32;
         }
         if self.last_premul_argb != premul_bgra && !self.pixel_ptr.is_null() {
@@ -127,12 +148,37 @@ impl ZebraBrushSurface {
     }
 }
 
+impl Drop for ZebraBrushSurface {
+    fn drop(&mut self) {
+        // SAFETY: Restoring the original bitmap and deleting the owned 1x1 DIB + memory DC.
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.bmp.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+        self.mem_dc = HDC::default();
+        self.bmp = HBITMAP::default();
+        self.old_bmp = HGDIOBJ::default();
+        self.pixel_ptr = std::ptr::null_mut();
+        self.last_premul_argb = 0;
+    }
+}
+
 thread_local! {
-    static ZEBRA_SURFACE: RefCell<ZebraBrushSurface> = RefCell::new(ZebraBrushSurface {
-        mem_dc: HDC::default(),
-        bmp: HBITMAP::default(),
-        pixel_ptr: std::ptr::null_mut(),
-        last_premul_argb: 0,
+    static ZEBRA_SURFACE: RefCell<ZebraBrushSurface> = RefCell::new(ZebraBrushSurface::default());
+}
+
+pub fn release_thread_scratch() {
+    ZEBRA_SURFACE.with(|cell| {
+        if let Ok(mut surf) = cell.try_borrow_mut() {
+            *surf = ZebraBrushSurface::default();
+        }
     });
 }
 
@@ -737,4 +783,32 @@ unsafe extern "C" fn dui_paint_background_hook(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zebra_surface_drop_and_release_thread_scratch() {
+        assert!(
+            std::mem::needs_drop::<ZebraBrushSurface>(),
+            "ZebraBrushSurface must implement Drop to free GDI handles"
+        );
+        // SAFETY: Exercising thread-local 1x1 DIB allocation and cleanup in isolation.
+        unsafe {
+            ZEBRA_SURFACE.with(|cell| {
+                let mut surf = cell.borrow_mut();
+                assert!(surf.ensure(0x20FF_FFFF).is_some());
+                assert!(!surf.mem_dc.0.is_null());
+                assert!(!surf.bmp.0.is_null());
+            });
+        }
+        release_thread_scratch();
+        ZEBRA_SURFACE.with(|cell| {
+            let surf = cell.borrow();
+            assert!(surf.mem_dc.0.is_null());
+            assert!(surf.bmp.0.is_null());
+        });
+    }
 }

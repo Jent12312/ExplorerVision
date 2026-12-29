@@ -2,12 +2,14 @@
 //! bounds and keep their native brushes until the corresponding host is visible.
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use explorer_glass_core::{DpiContextGuard, GlassGraphicsContext, GlassSurface, SurfaceStyle};
 use explorer_tags_core::{
     publish_uwp_backdrops, read_uwp_surface_reports, GlassLivePayload, GlassUwpSurfaceReport,
+    GLASS_UWP_CLIP_APPLIED,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -17,7 +19,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, RegisterWindowMessageW,
 };
 
-use crate::explorer_glass::{cached_is_dark, current_glass_payload, is_glass_mode_active};
+use crate::explorer_glass::{
+    cached_is_dark, current_glass_payload, existing_shared_glass_ctx, handle_glass_error,
+    is_glass_mode_active, reset_shared_glass_ctx, shared_glass_ctx, trim_shared_glass_ctx,
+};
+
+const UWP_IDLE_TEARDOWN_SECS: u64 = 8;
+
+static UWP_ANY_VISIBLE: AtomicBool = AtomicBool::new(false);
+static UWP_ACTIVE_SURFACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_any_uwp_flyout_visible() -> bool {
+    UWP_ANY_VISIBLE.load(Ordering::Acquire)
+}
+
+pub fn active_uwp_surface_count() -> usize {
+    UWP_ACTIVE_SURFACE_COUNT.load(Ordering::Acquire)
+}
+
+/// Handshake contract with `ExplorerGlassUwp.dll`:
+/// Only round the DComp backdrop when the UWP host explicitly confirmed
+/// hardware `CompositionGeometricClip` at a matching radius (`<= 0.5` DIP delta).
+/// Legacy/unclipped UWP DLLs (`clip_flags == 0` or `GLASS_UWP_CLIP_FAILED`) safely fall back to `0.0`.
+pub fn effective_uwp_corner_radius(requested_dip: f32, report: GlassUwpSurfaceReport) -> f32 {
+    if requested_dip <= 0.5 {
+        return 0.0;
+    }
+    if (report.clip_flags & GLASS_UWP_CLIP_APPLIED) == 0 {
+        return 0.0;
+    }
+    let clipped_dip = (report.clipped_radius_tenths as f32) / 10.0;
+    if (clipped_dip - requested_dip).abs() <= 0.5 {
+        requested_dip
+    } else {
+        0.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -35,13 +72,13 @@ struct Flyout {
     bounds: Option<(RECT, RECT)>,
     surface: Option<GlassSurface>,
     style: Option<SurfaceStyle>,
+    hidden_since: Option<Instant>,
 }
 
 #[derive(Default)]
 struct ShellGlass {
     start: Flyout,
     search: Flyout,
-    ctx: Option<GlassGraphicsContext>,
     retry_until: Option<Instant>,
 }
 
@@ -174,10 +211,38 @@ impl Flyout {
         }
     }
 
-    fn hide(&self) {
+    fn hide(&mut self) -> bool {
         if let Some(surf) = &self.surface {
             surf.hide_backdrop();
+            let since = *self.hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(UWP_IDLE_TEARDOWN_SECS) {
+                self.teardown_surface();
+                return true;
+            }
+        } else {
+            self.hidden_since = None;
         }
+        false
+    }
+
+    fn teardown_surface(&mut self) {
+        if let Some(mut surf) = self.surface.take() {
+            if let Some(ctx) = existing_shared_glass_ctx() {
+                surf.detach(&ctx);
+            } else {
+                surf.mark_target_destroyed();
+            }
+        }
+        self.style = None;
+        self.hidden_since = None;
+    }
+
+    fn remaining_teardown_ms(&self) -> Option<u32> {
+        self.surface.as_ref()?;
+        let since = self.hidden_since?;
+        let target = Duration::from_secs(UWP_IDLE_TEARDOWN_SECS);
+        let rem = target.saturating_sub(since.elapsed());
+        Some((rem.as_millis() as u32).clamp(250, UWP_IDLE_TEARDOWN_SECS as u32 * 1000))
     }
 
     fn backdrop(&self) -> u64 {
@@ -193,6 +258,7 @@ impl Flyout {
         if report.seq != 0 {
             let hwnd = HWND(report.core_hwnd as *mut c_void);
             if self.target != hwnd || self.pid != report.pid {
+                self.teardown_surface();
                 *self = Self {
                     target: hwnd,
                     pid: report.pid,
@@ -202,6 +268,7 @@ impl Flyout {
             self.reported_visible = report.visible != 0;
         }
         if !target_matches(self.target, self.pid) {
+            self.teardown_surface();
             *self = Self::default();
             return false;
         }
@@ -212,10 +279,10 @@ impl Flyout {
         &mut self,
         panel: Panel,
         report: GlassUwpSurfaceReport,
-        ctx: &mut Option<GlassGraphicsContext>,
         payload: &GlassLivePayload,
         style: &SurfaceStyle,
     ) {
+        self.hidden_since = None;
         let mut core = RECT::default();
         // SAFETY: Querying physical bounds on a validated CoreWindow.
         if unsafe { GetWindowRect(self.target, &mut core) }.is_err() {
@@ -228,31 +295,45 @@ impl Flyout {
         };
         self.bounds = Some((core, rect));
 
-        if ctx.is_none() {
-            *ctx = GlassGraphicsContext::new().ok();
-        }
-        let Some(ctx) = ctx.as_ref() else { return };
+        let Some(ctx) = shared_glass_ctx() else {
+            return;
+        };
+        let ctx_ref: &GlassGraphicsContext = &ctx;
         if let Some(surf) = &mut self.surface {
             surf.set_custom_frame_rect(Some(rect));
-            if self.style != Some(*style) && surf.apply_style(ctx, style, None).is_ok() {
-                self.style = Some(*style);
+            if self.style != Some(*style) {
+                match surf.apply_style(ctx_ref, style, None) {
+                    Ok(()) => self.style = Some(*style),
+                    Err(e) => handle_glass_error(&e),
+                }
             }
             // Avoid SetWindowPos and a DComp commit on every timer tick. The
             // provider updates moving windows even when our own frame is fixed.
-            if surf.ensure_z_order(ctx).is_ok() {
-                return;
+            match surf.ensure_z_order(ctx_ref) {
+                Ok(()) => return,
+                Err(e) => {
+                    handle_glass_error(&e);
+                    self.teardown_surface();
+                }
             }
-            self.surface = None;
         }
-        self.surface = GlassSurface::attach_external_rect(
-            ctx,
+        match GlassSurface::attach_external_rect(
+            ctx_ref,
             self.target,
             Some(rect),
             &payload.capability,
             style,
-        )
-        .ok();
-        self.style = self.surface.as_ref().map(|_| *style);
+        ) {
+            Ok(surf) => {
+                self.surface = Some(surf);
+                self.style = Some(*style);
+            }
+            Err(e) => {
+                handle_glass_error(&e);
+                self.surface = None;
+                self.style = None;
+            }
+        }
     }
 }
 
@@ -268,7 +349,16 @@ impl ShellGlass {
             publish_uwp_backdrops(0, if stop { u64::MAX } else { 0 });
             self.start.notify();
             self.search.notify();
+            self.start.teardown_surface();
+            self.search.teardown_surface();
             *self = Self::default();
+            UWP_ANY_VISIBLE.store(false, Ordering::Release);
+            UWP_ACTIVE_SURFACE_COUNT.store(0, Ordering::Release);
+            if !enabled {
+                reset_shared_glass_ctx();
+            } else {
+                trim_shared_glass_ctx();
+            }
             return 0;
         }
 
@@ -279,9 +369,17 @@ impl ShellGlass {
         }
         let (start_report, search_report) = read_uwp_surface_reports().unwrap_or_default();
         let _dpi = DpiContextGuard::enter_pm_v2();
-        let style = payload
+        let is_dark = cached_is_dark();
+        let start_radius =
+            effective_uwp_corner_radius(payload.config.corner_radius, start_report);
+        let search_radius =
+            effective_uwp_corner_radius(payload.config.corner_radius, search_report);
+        let start_style = payload
             .config
-            .shell_flyout_surface_style(cached_is_dark(), 0.0);
+            .shell_flyout_surface_style(is_dark, start_radius);
+        let search_style = payload
+            .config
+            .shell_flyout_surface_style(is_dark, search_radius);
         let start_open = self.start.update_target(start_report);
         let search_open = self.search.update_target(search_report);
         let start_open =
@@ -292,27 +390,23 @@ impl ShellGlass {
 
         // Hide the outgoing host before doing any potentially slow DComp work
         // for its replacement. Never leave a Search-sized rectangle over Start.
+        let mut did_teardown = false;
         if !show_search {
-            self.search.hide();
+            did_teardown |= self.search.hide();
         }
         if !show_start {
-            self.start.hide();
+            did_teardown |= self.start.hide();
         }
         let start_hwnd = if show_start {
             self.start
-                .sync(Panel::Start, start_report, &mut self.ctx, &payload, &style);
+                .sync(Panel::Start, start_report, &payload, &start_style);
             self.start.backdrop()
         } else {
             0
         };
         let search_hwnd = if show_search {
-            self.search.sync(
-                Panel::Search,
-                search_report,
-                &mut self.ctx,
-                &payload,
-                &style,
-            );
+            self.search
+                .sync(Panel::Search, search_report, &payload, &search_style);
             self.search.backdrop()
         } else {
             0
@@ -332,11 +426,23 @@ impl ShellGlass {
             self.search.notify();
         }
         if !start {
+            self.start.teardown_surface();
             self.start = Flyout::default();
+            did_teardown = true;
         }
         if !search {
+            self.search.teardown_surface();
             self.search = Flyout::default();
+            did_teardown = true;
         }
+        if did_teardown {
+            trim_shared_glass_ctx();
+        }
+
+        let surf_count =
+            usize::from(self.start.surface.is_some()) + usize::from(self.search.surface.is_some());
+        UWP_ACTIVE_SURFACE_COUNT.store(surf_count, Ordering::Release);
+        UWP_ANY_VISIBLE.store(show_start || show_search || start_open || search_open, Ordering::Release);
 
         if self.retry_until.is_some_and(|until| Instant::now() < until) {
             16
@@ -345,7 +451,16 @@ impl ShellGlass {
             // cloak and late XAML layout changes when there is no user input.
             80
         } else {
-            0
+            // Arm a single dormant teardown wakeup for hidden surfaces; return 0 once cleaned.
+            match (
+                self.start.remaining_teardown_ms(),
+                self.search.remaining_teardown_ms(),
+            ) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            }
         }
     }
 }
@@ -446,5 +561,33 @@ mod tests {
             panel_rect(Panel::Search, RECT::default(), Default::default(), None),
             None
         );
+    }
+
+    #[test]
+    fn test_effective_uwp_corner_radius_handshake_and_legacy_fallback() {
+        let legacy = GlassUwpSurfaceReport::default();
+        assert_eq!(effective_uwp_corner_radius(12.0, legacy), 0.0);
+
+        let failed = GlassUwpSurfaceReport {
+            clip_flags: explorer_tags_core::GLASS_UWP_CLIP_FAILED,
+            clipped_radius_tenths: 120,
+            ..Default::default()
+        };
+        assert_eq!(effective_uwp_corner_radius(12.0, failed), 0.0);
+
+        let applied = GlassUwpSurfaceReport {
+            clip_flags: explorer_tags_core::GLASS_UWP_CLIP_APPLIED,
+            clipped_radius_tenths: 120,
+            ..Default::default()
+        };
+        assert_eq!(effective_uwp_corner_radius(12.0, applied), 12.0);
+        assert_eq!(effective_uwp_corner_radius(0.0, applied), 0.0);
+
+        let mismatch = GlassUwpSurfaceReport {
+            clip_flags: explorer_tags_core::GLASS_UWP_CLIP_APPLIED,
+            clipped_radius_tenths: 40,
+            ..Default::default()
+        };
+        assert_eq!(effective_uwp_corner_radius(12.0, mismatch), 0.0);
     }
 }

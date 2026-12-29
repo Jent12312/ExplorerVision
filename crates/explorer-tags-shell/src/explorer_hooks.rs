@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use explorer_tags_core::{
     ensure_storage_symbols_resolved, extract_pe_rsds, load_cached_storage_offsets,
-    merge_tag_lists, parse_tag_list, read_file_tags_fast, read_item_tags, send_broker_request,
-    system_windows_storage_path, BrokerRequest, BrokerResponse, ExplorerFxSnapshot,
-    StorageSymbolOffsets,
+    merge_tag_lists, parse_tag_list, read_file_tags_fast, read_fx_snapshot, read_item_tags,
+    send_broker_request, system_windows_storage_path, wait_for_fx_update, BrokerRequest,
+    BrokerResponse, ExplorerFxSnapshot, StorageSymbolOffsets,
 };
 use minhook::MinHook;
 use windows::core::{w, Interface, IUnknown, GUID, HRESULT, PCWSTR, PWSTR, VARIANT};
@@ -222,7 +222,11 @@ fn resolve_storage_offsets_with_wait() -> Option<StorageSymbolOffsets> {
 fn hook_worker_main() {
     crate::safety::install_shell_panic_hook();
 
-    if refresh_live_fx_once().is_none() {
+    if let Some(snap) = read_fx_snapshot() {
+        if let Ok(mut w) = live_fx_lock().write() {
+            *w = snap;
+        }
+    } else if refresh_live_fx_once().is_none() {
         let _ = load_fx_from_disk_fallback();
     }
 
@@ -245,8 +249,22 @@ fn hook_worker_main() {
 
     let mut last_snap = live_fx_snapshot();
     loop {
-        std::thread::sleep(Duration::from_millis(1200));
-        if let Some(next_snap) = refresh_live_fx_once() {
+        // Block on the named Win32 FX change event (30s fallback for legacy tray or startup race) — 0% idle CPU.
+        let _signaled = wait_for_fx_update(30_000);
+        let next_opt = if let Some(snap) = read_fx_snapshot() {
+            if snap != last_snap {
+                if let Ok(mut w) = live_fx_lock().write() {
+                    *w = snap.clone();
+                }
+                Some(snap)
+            } else {
+                None
+            }
+        } else {
+            refresh_live_fx_once()
+        };
+
+        if let Some(next_snap) = next_opt {
             if next_snap.hide_focus_rect != last_snap.hide_focus_rect
                 || next_snap.zebra_stripes != last_snap.zebra_stripes
                 || next_snap.zebra_opacity != last_snap.zebra_opacity

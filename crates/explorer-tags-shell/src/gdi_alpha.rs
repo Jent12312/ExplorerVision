@@ -153,9 +153,20 @@ pub fn classify_gdip_ribbon_fill(argb: u32, w: f32, h: f32, is_dark: bool) -> Gd
 static IAT_PATCHES: OnceLock<Mutex<Vec<IatPatch>>> = OnceLock::new();
 static PATCHED_MODULES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+const PERSISTENT_MAX_W: i32 = 1024;
+const PERSISTENT_MAX_H: i32 = 128;
+
 thread_local! {
     static IN_ALPHA_REPAIR: Cell<bool> = const { Cell::new(false) };
     static DUAL_SURFACE: RefCell<Option<DualPassSurface>> = const { RefCell::new(None) };
+}
+
+pub fn release_thread_scratch() {
+    DUAL_SURFACE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
 }
 
 struct ReentrancyGuard;
@@ -210,10 +221,21 @@ impl DualPassSurface {
 
         let mut black_ptr: *mut c_void = std::ptr::null_mut();
         let mut white_ptr: *mut c_void = std::ptr::null_mut();
-        let black_bmp =
-            CreateDIBSection(black_dc, &bmi, DIB_RGB_COLORS, &mut black_ptr, None, 0).ok()?;
-        let white_bmp =
-            CreateDIBSection(white_dc, &bmi, DIB_RGB_COLORS, &mut white_ptr, None, 0).ok()?;
+        let Ok(black_bmp) =
+            CreateDIBSection(black_dc, &bmi, DIB_RGB_COLORS, &mut black_ptr, None, 0)
+        else {
+            let _ = DeleteDC(black_dc);
+            let _ = DeleteDC(white_dc);
+            return None;
+        };
+        let Ok(white_bmp) =
+            CreateDIBSection(white_dc, &bmi, DIB_RGB_COLORS, &mut white_ptr, None, 0)
+        else {
+            let _ = DeleteObject(black_bmp);
+            let _ = DeleteDC(black_dc);
+            let _ = DeleteDC(white_dc);
+            return None;
+        };
 
         if black_ptr.is_null() || white_ptr.is_null() {
             let _ = DeleteObject(black_bmp);
@@ -244,8 +266,8 @@ impl DualPassSurface {
         if req_w <= self.width && req_h <= self.height {
             return true;
         }
-        let next_w = req_w.max(self.width).clamp(64, 4096);
-        let next_h = req_h.max(self.height).clamp(32, 2048);
+        let next_w = req_w.max(self.width).clamp(64, PERSISTENT_MAX_W);
+        let next_h = req_h.max(self.height).clamp(32, PERSISTENT_MAX_H);
         if let Some(new_surf) = Self::create(next_w, next_h) {
             *self = new_surf;
             true
@@ -620,10 +642,61 @@ unsafe fn copy_dc_text_state(src: HDC, dst: HDC) -> HGDIOBJ {
     old_font
 }
 
+unsafe fn run_dual_pass_with_surface(
+    surf: &mut DualPassSurface,
+    hdc: HDC,
+    rc: RECT,
+    w: i32,
+    h: i32,
+    mut draw_fn: impl FnMut(HDC, &mut RECT),
+) -> bool {
+    let _ = PatBlt(surf.black_dc, 0, 0, w, h, BLACKNESS);
+    let _ = PatBlt(surf.white_dc, 0, 0, w, h, WHITENESS);
+
+    let old_b = copy_dc_text_state(hdc, surf.black_dc);
+    let old_w = copy_dc_text_state(hdc, surf.white_dc);
+
+    let mut local_rc_b = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let mut local_rc_w = local_rc_b;
+
+    draw_fn(surf.black_dc, &mut local_rc_b);
+    draw_fn(surf.white_dc, &mut local_rc_w);
+
+    if !old_b.is_invalid() {
+        SelectObject(surf.black_dc, old_b);
+    }
+    if !old_w.is_invalid() {
+        SelectObject(surf.white_dc, old_w);
+    }
+
+    let stride = surf.width as usize * 4;
+    for row in 0..(h as usize) {
+        let offset = row * stride;
+        let row_bytes = w as usize * 4;
+        let b_slice = std::slice::from_raw_parts_mut(surf.black_bits.add(offset), row_bytes);
+        let w_slice = std::slice::from_raw_parts(surf.white_bits.add(offset), row_bytes);
+        extract_dual_pass_premultiplied_bgra_in_place(b_slice, w_slice);
+    }
+
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = GdiAlphaBlend(hdc, rc.left, rc.top, w, h, surf.black_dc, 0, 0, w, h, blend);
+    true
+}
+
 unsafe fn dual_pass_render_rect(
     hdc: HDC,
     rc: RECT,
-    mut draw_fn: impl FnMut(HDC, &mut RECT),
+    draw_fn: impl FnMut(HDC, &mut RECT),
 ) -> bool {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
@@ -631,10 +704,20 @@ unsafe fn dual_pass_render_rect(
         return false;
     }
 
+    if w > PERSISTENT_MAX_W || h > PERSISTENT_MAX_H {
+        let Some(mut temp) = DualPassSurface::create(w, h) else {
+            return false;
+        };
+        return run_dual_pass_with_surface(&mut temp, hdc, rc, w, h, draw_fn);
+    }
+
     DUAL_SURFACE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
-            *borrow = DualPassSurface::create(w.max(256), h.max(64));
+            *borrow = DualPassSurface::create(
+                w.clamp(64, PERSISTENT_MAX_W),
+                h.clamp(32, PERSISTENT_MAX_H),
+            );
         }
         let Some(surf) = borrow.as_mut() else {
             return false;
@@ -642,48 +725,7 @@ unsafe fn dual_pass_render_rect(
         if !surf.ensure_size(w, h) {
             return false;
         }
-
-        let _ = PatBlt(surf.black_dc, 0, 0, w, h, BLACKNESS);
-        let _ = PatBlt(surf.white_dc, 0, 0, w, h, WHITENESS);
-
-        let old_b = copy_dc_text_state(hdc, surf.black_dc);
-        let old_w = copy_dc_text_state(hdc, surf.white_dc);
-
-        let mut local_rc_b = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        let mut local_rc_w = local_rc_b;
-
-        draw_fn(surf.black_dc, &mut local_rc_b);
-        draw_fn(surf.white_dc, &mut local_rc_w);
-
-        if !old_b.is_invalid() {
-            SelectObject(surf.black_dc, old_b);
-        }
-        if !old_w.is_invalid() {
-            SelectObject(surf.white_dc, old_w);
-        }
-
-        let stride = surf.width as usize * 4;
-        for row in 0..(h as usize) {
-            let offset = row * stride;
-            let row_bytes = w as usize * 4;
-            let b_slice = std::slice::from_raw_parts_mut(surf.black_bits.add(offset), row_bytes);
-            let w_slice = std::slice::from_raw_parts(surf.white_bits.add(offset), row_bytes);
-            extract_dual_pass_premultiplied_bgra_in_place(b_slice, w_slice);
-        }
-
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = GdiAlphaBlend(hdc, rc.left, rc.top, w, h, surf.black_dc, 0, 0, w, h, blend);
-        true
+        run_dual_pass_with_surface(surf, hdc, rc, w, h, draw_fn)
     })
 }
 
@@ -1725,5 +1767,57 @@ mod tests {
             extract_dual_pass_premultiplied_bgra_scalar(&mut black_scalar, &white);
             assert_eq!(black_sse, black_scalar, "mismatch at {pixel_count} pixels");
         }
+    }
+
+    #[test]
+    fn test_dual_surface_caps_persistent_dib_and_handles_oversized_rect() {
+        release_thread_scratch();
+        // SAFETY: Creating a throwaway 1x1 memory DC to exercise `dual_pass_render_rect` safely in unit tests.
+        unsafe {
+            let dst_dc = CreateCompatibleDC(HDC::default());
+            assert!(!dst_dc.is_invalid());
+            let mut drew_small = false;
+            let ok_small = dual_pass_render_rect(
+                dst_dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 48,
+                },
+                |_dc, _rc| {
+                    drew_small = true;
+                },
+            );
+            assert!(ok_small && drew_small);
+
+            let mut drew_big = false;
+            let ok_big = dual_pass_render_rect(
+                dst_dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2000,
+                    bottom: 400,
+                },
+                |_dc, _rc| {
+                    drew_big = true;
+                },
+            );
+            assert!(ok_big && drew_big);
+            let _ = DeleteDC(dst_dc);
+        }
+
+        DUAL_SURFACE.with(|cell| {
+            let b = cell.borrow();
+            let surf = b.as_ref().expect("persistent scratch should exist after small draw");
+            assert!(surf.width <= 1024, "persistent width exceeded cap: {}", surf.width);
+            assert!(surf.height <= 128, "persistent height exceeded cap: {}", surf.height);
+        });
+
+        release_thread_scratch();
+        DUAL_SURFACE.with(|cell| {
+            assert!(cell.borrow().is_none(), "release_thread_scratch must drop persistent DIB");
+        });
     }
 }

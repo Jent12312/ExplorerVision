@@ -17,6 +17,9 @@ struct PanelScratchSurface {
     bits: *mut u8,
 }
 
+const PERSISTENT_MAX_W: i32 = 1024;
+const PERSISTENT_MAX_H: i32 = 128;
+
 impl PanelScratchSurface {
     unsafe fn create(w: i32, h: i32) -> Option<Self> {
         let w = w.clamp(16, 2048);
@@ -38,7 +41,10 @@ impl PanelScratchSurface {
             ..Default::default()
         };
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0).ok()?;
+        let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
         if ptr.is_null() {
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -59,7 +65,9 @@ impl PanelScratchSurface {
         if w <= self.width && h <= self.height {
             return true;
         }
-        if let Some(next) = Self::create(w.max(self.width), h.max(self.height)) {
+        let next_w = w.max(self.width).clamp(16, PERSISTENT_MAX_W);
+        let next_h = h.max(self.height).clamp(16, PERSISTENT_MAX_H);
+        if let Some(next) = Self::create(next_w, next_h) {
             *self = next;
             true
         } else {
@@ -86,6 +94,14 @@ impl Drop for PanelScratchSurface {
 
 thread_local! {
     static PANEL_SURFACE: RefCell<Option<PanelScratchSurface>> = const { RefCell::new(None) };
+}
+
+pub fn release_thread_scratch() {
+    PANEL_SURFACE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
 }
 
 #[inline]
@@ -150,14 +166,46 @@ pub fn file_tab_colors(hovered: bool, pressed: bool, is_dark: bool) -> ((u8, u8,
     (border, fill)
 }
 
+unsafe fn blend_dib_with_surface(
+    surf: &mut PanelScratchSurface,
+    hdc: HDC,
+    rc: RECT,
+    w: i32,
+    h: i32,
+    fill_fn: impl FnOnce(&mut [u8], usize),
+) {
+    let stride_bytes = (surf.width as usize) * 4;
+    let total_bytes = stride_bytes * (h as usize);
+    let slice = std::slice::from_raw_parts_mut(surf.bits, total_bytes);
+    slice.fill(0);
+    fill_fn(slice, stride_bytes);
+
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = GdiAlphaBlend(hdc, rc.left, rc.top, w, h, surf.dc, 0, 0, w, h, blend);
+}
+
 unsafe fn blend_dib_rect(hdc: HDC, rc: RECT, w: i32, h: i32, fill_fn: impl FnOnce(&mut [u8], usize)) {
     if hdc.is_invalid() || w <= 0 || h <= 0 || w > 2048 || h > 512 {
+        return;
+    }
+    if w > PERSISTENT_MAX_W || h > PERSISTENT_MAX_H {
+        if let Some(mut temp) = PanelScratchSurface::create(w, h) {
+            blend_dib_with_surface(&mut temp, hdc, rc, w, h, fill_fn);
+        }
         return;
     }
     PANEL_SURFACE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
-            *borrow = PanelScratchSurface::create(w.max(64), h.max(32));
+            *borrow = PanelScratchSurface::create(
+                w.clamp(64, PERSISTENT_MAX_W),
+                h.clamp(32, PERSISTENT_MAX_H),
+            );
         }
         let Some(surf) = borrow.as_mut() else {
             return;
@@ -165,19 +213,7 @@ unsafe fn blend_dib_rect(hdc: HDC, rc: RECT, w: i32, h: i32, fill_fn: impl FnOnc
         if !surf.ensure_size(w, h) {
             return;
         }
-        let stride_bytes = (surf.width as usize) * 4;
-        let total_bytes = stride_bytes * (h as usize);
-        let slice = std::slice::from_raw_parts_mut(surf.bits, total_bytes);
-        slice.fill(0);
-        fill_fn(slice, stride_bytes);
-
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = GdiAlphaBlend(hdc, rc.left, rc.top, w, h, surf.dc, 0, 0, w, h, blend);
+        blend_dib_with_surface(surf, hdc, rc, w, h, fill_fn);
     });
 }
 

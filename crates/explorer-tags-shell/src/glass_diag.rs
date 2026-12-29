@@ -8,6 +8,12 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     RedrawWindow, WindowFromDC, HDC, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
 };
+use windows::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetAncestor, GetClassNameW, GetClientRect, GetWindowLongPtrW, GetWindowRect,
     IsWindowVisible, GA_PARENT, GWL_EXSTYLE, GWL_STYLE,
@@ -276,10 +282,57 @@ pub fn flush_if_expired() {
         }
     }
 
+    report.push_str("\n--- Multi-Monitor & Desktop Backdrop ---\n");
+    for line in explorer_glass_core::collect_backdrop_diag_lines() {
+        report.push_str(&line);
+        report.push('\n');
+    }
+
+    report.push_str("\n--- Process Memory & Handles ---\n");
+    report.push_str(&collect_process_memory_diag_line());
+    report.push('\n');
+
     let dir = TagsStore::app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let log_path = dir.join("glass_diag.log");
     let _ = std::fs::write(log_path, report.as_bytes());
+}
+
+fn collect_process_memory_diag_line() -> String {
+    let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Querying process working set, private bytes, and GDI/USER handle counts for the current process.
+    let (ws_bytes, priv_bytes, gdi_objs, user_objs) = unsafe {
+        let proc_h = GetCurrentProcess();
+        let ok = K32GetProcessMemoryInfo(
+            proc_h,
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .as_bool();
+        let ws = if ok { pmc.WorkingSetSize } else { 0 };
+        let priv_b = if ok { pmc.PrivateUsage } else { 0 };
+        let gdi = GetGuiResources(proc_h, GR_GDIOBJECTS);
+        let usr = GetGuiResources(proc_h, GR_USEROBJECTS);
+        (ws, priv_b, gdi, usr)
+    };
+    format!(
+        "pid={} working_set={:.2}MB ({}B) private_bytes={:.2}MB ({}B) gdi_handles={} user_handles={} surfaces(explorer={}, taskbar={}, overflow={}, uwp={}) shared_ctx_alive={}",
+        std::process::id(),
+        ws_bytes as f64 / (1024.0 * 1024.0),
+        ws_bytes,
+        priv_bytes as f64 / (1024.0 * 1024.0),
+        priv_bytes,
+        gdi_objs,
+        user_objs,
+        crate::explorer_glass::active_explorer_surface_count(),
+        crate::taskbar_glass::active_taskbar_surface_count(),
+        crate::tray_overflow_glass::active_overflow_surface_count(),
+        crate::uwp_shell_glass::active_uwp_surface_count(),
+        crate::explorer_glass::existing_shared_glass_ctx().is_some(),
+    )
 }
 
 #[cfg(test)]

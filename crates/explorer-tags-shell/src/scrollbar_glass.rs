@@ -21,6 +21,11 @@ struct ScrollbarScratchSurface {
     bits: *mut u8,
 }
 
+#[inline]
+fn fits_persistent_scrollbar(w: i32, h: i32) -> bool {
+    (w <= 64 && h <= 1024) || (w <= 1024 && h <= 64)
+}
+
 impl ScrollbarScratchSurface {
     unsafe fn create(w: i32, h: i32) -> Option<Self> {
         let w = w.clamp(16, 2048);
@@ -42,7 +47,10 @@ impl ScrollbarScratchSurface {
             ..Default::default()
         };
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0).ok()?;
+        let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
         if ptr.is_null() {
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -63,7 +71,14 @@ impl ScrollbarScratchSurface {
         if w <= self.width && h <= self.height {
             return true;
         }
-        if let Some(next) = Self::create(w.max(self.width), h.max(self.height)) {
+        let grown_w = w.max(self.width);
+        let grown_h = h.max(self.height);
+        let (next_w, next_h) = if fits_persistent_scrollbar(grown_w, grown_h) {
+            (grown_w, grown_h)
+        } else {
+            (w, h)
+        };
+        if let Some(next) = Self::create(next_w, next_h) {
             *self = next;
             true
         } else {
@@ -90,6 +105,36 @@ impl Drop for ScrollbarScratchSurface {
 
 thread_local! {
     static SCROLLBAR_SURFACE: RefCell<Option<ScrollbarScratchSurface>> = const { RefCell::new(None) };
+}
+
+pub fn release_thread_scratch() {
+    SCROLLBAR_SURFACE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
+}
+
+unsafe fn with_scrollbar_surface(w: i32, h: i32, f: impl FnOnce(&mut ScrollbarScratchSurface)) {
+    if !fits_persistent_scrollbar(w, h) {
+        if let Some(mut temp) = ScrollbarScratchSurface::create(w, h) {
+            f(&mut temp);
+        }
+        return;
+    }
+    SCROLLBAR_SURFACE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.is_none() {
+            *borrow = ScrollbarScratchSurface::create(w.max(32), h.max(32));
+        }
+        let Some(surf) = borrow.as_mut() else {
+            return;
+        };
+        if !surf.ensure_size(w, h) {
+            return;
+        }
+        f(surf);
+    });
 }
 
 pub fn scrollbar_thumb_color(state_id: i32, is_dark: bool) -> (u8, u8, u8, u8) {
@@ -250,17 +295,7 @@ unsafe fn draw_subtle_chevron(hdc: HDC, rect: RECT, state_id: i32, is_dark: bool
     } else {
         (20u8, 24u8, 32u8)
     };
-    SCROLLBAR_SURFACE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if borrow.is_none() {
-            *borrow = ScrollbarScratchSurface::create(64, 64);
-        }
-        let Some(surf) = borrow.as_mut() else {
-            return;
-        };
-        if !surf.ensure_size(w, h) {
-            return;
-        }
+    with_scrollbar_surface(w, h, |surf| {
         let stride_px = surf.width as usize;
         let slice = std::slice::from_raw_parts_mut(surf.bits, stride_px * (h as usize) * 4);
         slice.fill(0);
@@ -348,17 +383,7 @@ pub unsafe fn draw_glass_scrollbar_part(
                 return true;
             }
             let (r, g, b, max_a) = scrollbar_thumb_color(state_id, is_dark);
-            SCROLLBAR_SURFACE.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if borrow.is_none() {
-                    *borrow = ScrollbarScratchSurface::create(w.max(32), h.max(64));
-                }
-                let Some(surf) = borrow.as_mut() else {
-                    return;
-                };
-                if !surf.ensure_size(w, h) {
-                    return;
-                }
+            with_scrollbar_surface(w, h, |surf| {
                 let stride_px = surf.width as usize;
                 let slice =
                     std::slice::from_raw_parts_mut(surf.bits, stride_px * (h as usize) * 4);
@@ -454,17 +479,7 @@ pub unsafe fn draw_window_nc_scrollbars(hwnd: HWND, dpi: u32, is_dark: bool) -> 
                 }
             };
 
-            SCROLLBAR_SURFACE.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if borrow.is_none() {
-                    *borrow = ScrollbarScratchSurface::create(sb_w.max(32), sb_h.max(64));
-                }
-                let Some(surf) = borrow.as_mut() else {
-                    return;
-                };
-                if !surf.ensure_size(sb_w, sb_h) {
-                    return;
-                }
+            with_scrollbar_surface(sb_w, sb_h, |surf| {
                 let stride_px = surf.width as usize;
                 let slice =
                     std::slice::from_raw_parts_mut(surf.bits, stride_px * (sb_h as usize) * 4);

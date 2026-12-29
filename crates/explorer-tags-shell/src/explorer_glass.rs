@@ -2,11 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use explorer_glass_core::{
     disable_target_per_pixel_alpha, enable_target_per_pixel_alpha, CaptionButton,
-    ExplorerBackdropMode, ExplorerGlassAreas, GlassConfig, GlassGraphicsContext, GlassSurface,
+    ExplorerBackdropMode, ExplorerGlassAreas, GlassConfig, GlassError, GlassGraphicsContext,
+    GlassSurface,
 };
 use explorer_glass_dwm::{detect_os_build, load_cached_probe, read_dwmapi_fingerprint};
 use explorer_tags_core::{
@@ -66,7 +67,7 @@ use crate::titlebar_glass::CaptionOverlayChild;
 
 const SUBCLASS_ID: usize = 0x4547_4C53; // "EGLS"
 const CHILD_SUBCLASS_ID: usize = 0x4547_4348; // "EGCH"
-const ZSYNC_TIMER_ID: usize = 0x4547_5A53; // "EGZS"
+const IDLE_TRIM_TIMER_ID: usize = 0x4547_4954; // "EGIT"
 const UNCLOAK_FAILSAFE_TIMER_ID: usize = 0x4547_5543; // "EGUC"
 const UWP_FOLLOW_TIMER_ID: usize = 0x4547_5550; // "EGUP"
 const DRAG_FOLLOW_TIMER_ID: usize = 0x4547_4447; // "EGDG"
@@ -121,9 +122,11 @@ static ACTIVE_GLASS_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static EXCLUDED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static CLOSING_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static SHARED_GFX_CTX: OnceLock<Mutex<Option<Arc<GlassGraphicsContext>>>> = OnceLock::new();
 static SYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
 static ZSYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
 static UWP_SYNC_MSG_ID: OnceLock<u32> = OnceLock::new();
+static IDLE_TRIM_MSG_ID: OnceLock<u32> = OnceLock::new();
 static UWP_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static EVENT_HOST_HWND: AtomicUsize = AtomicUsize::new(0);
 static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -137,7 +140,6 @@ struct LiveResizeState {
 }
 
 thread_local! {
-    static THREAD_GFX_CTX: RefCell<Option<GlassGraphicsContext>> = const { RefCell::new(None) };
     static THREAD_SURFACES: RefCell<HashMap<isize, GlassSurface>> = RefCell::new(HashMap::new());
     static THREAD_SAVED_STYLES: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
     static THREAD_LIVE_RESIZE: RefCell<Option<LiveResizeState>> = const { RefCell::new(None) };
@@ -264,6 +266,116 @@ fn zsync_msg_id() -> u32 {
         // SAFETY: Registering a process-wide custom Win32 window message identifier.
         unsafe { RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassZSyncMsg")) }
     })
+}
+
+fn shared_gfx_lock() -> &'static Mutex<Option<Arc<GlassGraphicsContext>>> {
+    SHARED_GFX_CTX.get_or_init(|| Mutex::new(None))
+}
+
+pub fn shared_glass_ctx() -> Option<Arc<GlassGraphicsContext>> {
+    let mut guard = shared_gfx_lock().lock().ok()?;
+    if let Some(ctx) = guard.as_ref() {
+        return Some(Arc::clone(ctx));
+    }
+    let ctx = Arc::new(GlassGraphicsContext::new().ok()?);
+    *guard = Some(Arc::clone(&ctx));
+    Some(ctx)
+}
+
+pub fn existing_shared_glass_ctx() -> Option<Arc<GlassGraphicsContext>> {
+    shared_gfx_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().cloned())
+}
+
+pub fn trim_shared_glass_ctx() {
+    if let Some(ctx) = existing_shared_glass_ctx() {
+        ctx.trim();
+    }
+}
+
+pub fn reset_shared_glass_ctx() {
+    let dropped = shared_gfx_lock().lock().ok().and_then(|mut g| g.take());
+    drop(dropped);
+}
+
+pub fn handle_glass_error(err: &GlassError) {
+    if matches!(err, GlassError::DeviceLost) {
+        reset_shared_glass_ctx();
+    }
+}
+
+pub fn active_explorer_surface_count() -> usize {
+    active_hwnds_lock()
+        .lock()
+        .map(|s| s.len())
+        .unwrap_or(0)
+}
+
+pub fn has_active_explorer_glass() -> bool {
+    active_explorer_surface_count() > 0
+}
+
+pub fn should_refresh_wallpaper_on_settingchange(wparam: usize, _lparam: isize) -> bool {
+    const SPI_SETDESKWALLPAPER: usize = 0x0014;
+    wparam == SPI_SETDESKWALLPAPER
+}
+
+pub(crate) fn is_immersive_color_set_lparam(lparam: isize) -> bool {
+    if lparam == 0 {
+        return false;
+    }
+    // SAFETY: `WM_SETTINGCHANGE` lParam, when non-null, is a NUL-terminated UTF-16 string pointer.
+    unsafe {
+        let ptr = lparam as *const u16;
+        let mut len = 0usize;
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        utf16_contains_ascii_icase(slice, "immersivecolorset")
+    }
+}
+
+fn idle_trim_msg_id() -> u32 {
+    *IDLE_TRIM_MSG_ID.get_or_init(|| {
+        // SAFETY: Registering a process-wide custom Win32 window message identifier.
+        unsafe { RegisterWindowMessageW(windows::core::w!("ExplorerTagsGlassIdleTrimMsg")) }
+    })
+}
+
+pub fn schedule_idle_trim() {
+    let raw = EVENT_HOST_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Posting async idle-trim schedule message to `ExplorerTagsGlassEventHost`.
+    unsafe {
+        let _ = PostMessageW(hwnd, idle_trim_msg_id(), WPARAM(0), LPARAM(0));
+    }
+}
+
+fn release_all_thread_gdi_scratch() {
+    crate::gdi_alpha::release_thread_scratch();
+    crate::panel_glass::release_thread_scratch();
+    crate::scrollbar_glass::release_thread_scratch();
+    crate::titlebar_glass::release_thread_scratch();
+    crate::visual_hooks::release_thread_scratch();
+}
+
+unsafe fn prune_dead_hwnds() {
+    for lock in [
+        active_hwnds_lock(),
+        excluded_hwnds_lock(),
+        closing_hwnds_lock(),
+        subclassed_hwnds_lock(),
+    ] {
+        if let Ok(mut set) = lock.lock() {
+            set.retain(|&raw| IsWindow(HWND(raw as *mut c_void)).as_bool());
+        }
+    }
 }
 
 fn uwp_sync_msg_id() -> u32 {
@@ -954,7 +1066,6 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
     let active = is_glass_mode_active() && !excluded;
 
     if !active {
-        let _ = KillTimer(hwnd, ZSYNC_TIMER_ID);
         if let Ok(mut set) = active_hwnds_lock().lock() {
             set.remove(&key);
         }
@@ -965,13 +1076,11 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
         if let Some(mut surf) = removed {
             detach_child_subclasses(key);
             IN_GLASS_DETACH.with(|f| f.set(true));
-            THREAD_GFX_CTX.with(|ctx_cell| {
-                if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                    if let Some(ctx) = ctx_ref.as_ref() {
-                        surf.detach(ctx);
-                    }
-                }
-            });
+            if let Some(ctx) = existing_shared_glass_ctx() {
+                surf.detach(&ctx);
+            } else {
+                surf.mark_target_destroyed();
+            }
             let cap_removed = THREAD_CAPTION_OVERLAYS
                 .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
             if let Some(mut ov) = cap_removed {
@@ -983,6 +1092,12 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
             restore_original_window_style(hwnd);
             reset_frame_margins(hwnd);
             let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            let thread_empty = THREAD_SURFACES
+                .with(|m| m.try_borrow().map(|map| map.is_empty()).unwrap_or(false));
+            if thread_empty {
+                release_all_thread_gdi_scratch();
+                schedule_idle_trim();
+            }
         }
         return;
     }
@@ -1003,52 +1118,32 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
 
     apply_borderless_glass_style(hwnd);
 
-    THREAD_GFX_CTX.with(|ctx_cell| {
-        if let Ok(mut ctx_mut) = ctx_cell.try_borrow_mut() {
-            if ctx_mut.is_none() {
-                if let Ok(ctx) = GlassGraphicsContext::new() {
-                    *ctx_mut = Some(ctx);
-                }
-            }
-        }
-        let Ok(ctx_ref) = ctx_cell.try_borrow() else {
-            return;
-        };
-        let Some(ctx) = ctx_ref.as_ref() else {
-            return;
-        };
+    let Some(ctx_arc) = shared_glass_ctx() else {
+        return;
+    };
+    let ctx: &GlassGraphicsContext = &ctx_arc;
 
-        let exists = THREAD_SURFACES
-            .with(|map_cell| map_cell.try_borrow().map(|m| m.contains_key(&key)).unwrap_or(false));
+    let exists = THREAD_SURFACES
+        .with(|map_cell| map_cell.try_borrow().map(|m| m.contains_key(&key)).unwrap_or(false));
 
-        if exists {
-            let already_applied = THREAD_APPLIED_STATE.with(|st| {
-                st.try_borrow()
-                    .map(|m| m.get(&key).copied() == Some((payload.revision, is_dark)))
-                    .unwrap_or(false)
-            });
-            if !already_applied {
-                extend_frame_full(hwnd);
-                THREAD_SURFACES.with(|map_cell| {
-                    if let Ok(mut map) = map_cell.try_borrow_mut() {
-                        if let Some(surf) = map.get_mut(&key) {
-                            let _ = surf.apply_style(ctx, &style, Some(150));
-                            let _ = surf.sync_window_geometry_opts(ctx, hwnd, true, false);
-                        }
-                    }
-                });
-                THREAD_APPLIED_STATE.with(|st| {
-                    if let Ok(mut m) = st.try_borrow_mut() {
-                        m.insert(key, (payload.revision, is_dark));
-                    }
-                });
-            }
-            sync_caption_overlay_for_hwnd(hwnd);
-            attach_child_subclasses(hwnd);
-        } else if let Ok(surf) = GlassSurface::attach(ctx, hwnd, &payload.capability, &style) {
+    if exists {
+        let already_applied = THREAD_APPLIED_STATE.with(|st| {
+            st.try_borrow()
+                .map(|m| m.get(&key).copied() == Some((payload.revision, is_dark)))
+                .unwrap_or(false)
+        });
+        if !already_applied {
+            extend_frame_full(hwnd);
             THREAD_SURFACES.with(|map_cell| {
                 if let Ok(mut map) = map_cell.try_borrow_mut() {
-                    map.insert(key, surf);
+                    if let Some(surf) = map.get_mut(&key) {
+                        if let Err(e) = surf.apply_style(ctx, &style, Some(150)) {
+                            handle_glass_error(&e);
+                        }
+                        if let Err(e) = surf.sync_window_geometry_opts(ctx, hwnd, true, false) {
+                            handle_glass_error(&e);
+                        }
+                    }
                 }
             });
             THREAD_APPLIED_STATE.with(|st| {
@@ -1056,15 +1151,32 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
                     m.insert(key, (payload.revision, is_dark));
                 }
             });
-            if let Ok(mut set) = active_hwnds_lock().lock() {
-                set.insert(key);
-            }
-            sync_caption_overlay_for_hwnd(hwnd);
-            attach_child_subclasses(hwnd);
-            let _ = SetTimer(hwnd, ZSYNC_TIMER_ID, 2000, None);
-            let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
-    });
+        sync_caption_overlay_for_hwnd(hwnd);
+        attach_child_subclasses(hwnd);
+    } else {
+        match GlassSurface::attach(ctx, hwnd, &payload.capability, &style) {
+            Ok(surf) => {
+                THREAD_SURFACES.with(|map_cell| {
+                    if let Ok(mut map) = map_cell.try_borrow_mut() {
+                        map.insert(key, surf);
+                    }
+                });
+                THREAD_APPLIED_STATE.with(|st| {
+                    if let Ok(mut m) = st.try_borrow_mut() {
+                        m.insert(key, (payload.revision, is_dark));
+                    }
+                });
+                if let Ok(mut set) = active_hwnds_lock().lock() {
+                    set.insert(key);
+                }
+                sync_caption_overlay_for_hwnd(hwnd);
+                attach_child_subclasses(hwnd);
+                let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
+            Err(e) => handle_glass_error(&e),
+        }
+    }
 }
 
 unsafe fn ensure_attached_if_visible(hwnd: HWND) {
@@ -1083,21 +1195,16 @@ unsafe fn with_surface_mut<F: FnOnce(&GlassGraphicsContext, &mut GlassSurface)>(
     let Some(_op_guard) = SurfaceOpGuard::try_enter() else {
         return;
     };
-    THREAD_GFX_CTX.with(|ctx_cell| {
-        let Ok(ctx_ref) = ctx_cell.try_borrow() else {
+    let Some(ctx_arc) = existing_shared_glass_ctx() else {
+        return;
+    };
+    THREAD_SURFACES.with(|map_cell| {
+        let Ok(mut map) = map_cell.try_borrow_mut() else {
             return;
         };
-        let Some(ctx) = ctx_ref.as_ref() else {
-            return;
-        };
-        THREAD_SURFACES.with(|map_cell| {
-            let Ok(mut map) = map_cell.try_borrow_mut() else {
-                return;
-            };
-            if let Some(surf) = map.get_mut(&key) {
-                f(ctx, surf);
-            }
-        });
+        if let Some(surf) = map.get_mut(&key) {
+            f(&ctx_arc, surf);
+        }
     });
 }
 
@@ -1532,12 +1639,6 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 let _ = KillTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
                 set_window_cloak(hwnd, false);
                 return LRESULT(0);
-            } else if umsg == WM_TIMER && wparam.0 == ZSYNC_TIMER_ID {
-                crate::glass_diag::flush_if_expired();
-                with_surface_mut(key, |ctx, surf| {
-                    let _ = surf.ensure_z_order(ctx);
-                });
-                return LRESULT(0);
             } else if umsg == WM_DPICHANGED {
                 let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
                 with_surface_mut(key, |ctx, surf| {
@@ -1566,16 +1667,25 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                     let _ = surf.sync_window_geometry_opts(ctx, hwnd, refresh_z, refresh_monitors);
                 });
                 sync_caption_overlay_for_hwnd(hwnd);
-            } else if umsg == WM_THEMECHANGED
-                || umsg == WM_SETTINGCHANGE
-                || umsg == WM_DWMCOMPOSITIONCHANGED
-            {
-                refresh_cached_theme();
-                if umsg == WM_SETTINGCHANGE {
+            } else if umsg == WM_SETTINGCHANGE {
+                let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
+                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                if wp_changed {
                     with_surface_mut(key, |ctx, surf| {
                         let _ = surf.refresh_wallpaper(ctx);
                     });
                 }
+                if theme_changed {
+                    refresh_cached_theme();
+                    THREAD_APPLIED_STATE.with(|st| {
+                        if let Ok(mut m) = st.try_borrow_mut() {
+                            m.remove(&key);
+                        }
+                    });
+                    sync_surface_on_ui_thread(hwnd);
+                }
+            } else if umsg == WM_THEMECHANGED || umsg == WM_DWMCOMPOSITIONCHANGED {
+                refresh_cached_theme();
                 THREAD_APPLIED_STATE.with(|st| {
                     if let Ok(mut m) = st.try_borrow_mut() {
                         m.remove(&key);
@@ -1604,7 +1714,6 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 }
             } else if umsg == WM_NCDESTROY {
                 let _ = KillTimer(hwnd, UNCLOAK_FAILSAFE_TIMER_ID);
-                let _ = KillTimer(hwnd, ZSYNC_TIMER_ID);
                 set_window_cloak(hwnd, false);
                 let _ = THREAD_LIVE_RESIZE.with(|st| {
                     st.try_borrow_mut()
@@ -1619,16 +1728,9 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 let _ = THREAD_APPLIED_STATE
                     .with(|map| map.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
                 if let Some(mut surf) = removed {
-                    let mut detached = false;
-                    THREAD_GFX_CTX.with(|ctx_cell| {
-                        if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                            if let Some(ctx) = ctx_ref.as_ref() {
-                                surf.detach_on_destroy(ctx);
-                                detached = true;
-                            }
-                        }
-                    });
-                    if !detached {
+                    if let Some(ctx) = existing_shared_glass_ctx() {
+                        surf.detach_on_destroy(&ctx);
+                    } else {
                         surf.mark_target_destroyed();
                     }
                 }
@@ -1650,6 +1752,12 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 }
                 if let Ok(mut set) = subclassed_hwnds_lock().lock() {
                     set.remove(&key);
+                }
+                let thread_empty = THREAD_SURFACES
+                    .with(|m| m.try_borrow().map(|map| map.is_empty()).unwrap_or(false));
+                if thread_empty {
+                    release_all_thread_gdi_scratch();
+                    schedule_idle_trim();
                 }
                 let _ = RemoveWindowSubclass(hwnd, Some(explorer_glass_subclass_proc), SUBCLASS_ID);
             }
@@ -1993,11 +2101,11 @@ fn post_explorer_zsync_all() {
     if !is_glass_mode_active() {
         return;
     }
+    let hwnds: Vec<isize> = match active_hwnds_lock().lock() {
+        Ok(s) if !s.is_empty() => s.iter().copied().collect(),
+        _ => return,
+    };
     let msg = zsync_msg_id();
-    let hwnds: Vec<isize> = active_hwnds_lock()
-        .lock()
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default();
     for raw in hwnds {
         let hwnd = HWND(raw as *mut c_void);
         // SAFETY: Posting lightweight async Z-order sync message to active Explorer HWND.
@@ -2037,14 +2145,22 @@ unsafe extern "system" fn shell_win_event_proc(
     }
     let core_window = utf16_eq_ascii(class, "Windows.UI.Core.CoreWindow");
     match event {
-        EVENT_SYSTEM_MOVESIZESTART if !host.0.is_null() && is_glass_mode_active() => {
+        EVENT_SYSTEM_MOVESIZESTART
+            if !host.0.is_null()
+                && is_glass_mode_active()
+                && (has_active_explorer_glass()
+                    || crate::taskbar_glass::has_active_taskbar_glass()
+                    || crate::uwp_shell_glass::is_any_uwp_flyout_visible()) =>
+        {
             // Some window managers only report the final position of a drag.
             let _ = SetTimer(host, DRAG_FOLLOW_TIMER_ID, 16, None);
         }
         EVENT_SYSTEM_MOVESIZEEND if !host.0.is_null() => {
             let _ = KillTimer(host, DRAG_FOLLOW_TIMER_ID);
             crate::taskbar_glass::post_taskbar_state_refresh();
-            post_uwp_backdrop_sync();
+            if crate::uwp_shell_glass::is_any_uwp_flyout_visible() {
+                post_uwp_backdrop_sync();
+            }
         }
         EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_REORDER | EVENT_SYSTEM_MINIMIZEEND => {
             post_explorer_zsync_all();
@@ -2055,9 +2171,13 @@ unsafe extern "system" fn shell_win_event_proc(
             if crate::tray_overflow_glass::is_overflow_window_class(hwnd) {
                 crate::tray_overflow_glass::sync_tray_overflow_window(true);
             } else {
-                post_explorer_zsync_all();
+                if has_active_explorer_glass() {
+                    post_explorer_zsync_all();
+                }
                 crate::taskbar_glass::post_taskbar_geometry_refresh();
-                post_uwp_backdrop_sync();
+                if crate::uwp_shell_glass::is_any_uwp_flyout_visible() {
+                    post_uwp_backdrop_sync();
+                }
             }
         }
         EVENT_OBJECT_SHOW => {
@@ -2108,6 +2228,20 @@ unsafe extern "system" fn hotkey_wnd_proc(
         sync_uwp_and_update_timer(hwnd, false);
         return LRESULT(0);
     }
+    if msg == idle_trim_msg_id() {
+        let _ = SetTimer(hwnd, IDLE_TRIM_TIMER_ID, 8000, None);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == IDLE_TRIM_TIMER_ID {
+        let _ = KillTimer(hwnd, IDLE_TRIM_TIMER_ID);
+        prune_dead_hwnds();
+        if !is_glass_mode_active() {
+            reset_shared_glass_ctx();
+        } else {
+            trim_shared_glass_ctx();
+        }
+        return LRESULT(0);
+    }
     if msg == WM_TIMER && wparam.0 == DRAG_FOLLOW_TIMER_ID {
         // A closed window may never send MOVESIZEEND. Stop the fast timer
         // as soon as the foreground thread leaves its move/size loop.
@@ -2119,7 +2253,9 @@ unsafe extern "system" fn hotkey_wnd_proc(
             && info.flags.contains(GUI_INMOVESIZE)
         {
             crate::taskbar_glass::post_taskbar_geometry_refresh();
-            sync_uwp_and_update_timer(hwnd, false);
+            if crate::uwp_shell_glass::is_any_uwp_flyout_visible() {
+                sync_uwp_and_update_timer(hwnd, false);
+            }
         } else {
             let _ = KillTimer(hwnd, DRAG_FOLLOW_TIMER_ID);
         }
@@ -2136,10 +2272,12 @@ unsafe extern "system" fn hotkey_wnd_proc(
             crate::taskbar_glass::sync_all_taskbar_windows(true);
             crate::tray_overflow_glass::sync_tray_overflow_window(true);
             sync_uwp_and_update_timer(hwnd, false);
+            reset_shared_glass_ctx();
         }
         return LRESULT(0);
     }
     if msg == WM_NCDESTROY {
+        let _ = KillTimer(hwnd, IDLE_TRIM_TIMER_ID);
         let _ = KillTimer(hwnd, UWP_FOLLOW_TIMER_ID);
         let _ = KillTimer(hwnd, DRAG_FOLLOW_TIMER_ID);
         EVENT_HOST_HWND.store(0, Ordering::Release);
@@ -2288,8 +2426,13 @@ pub fn start_glass_watcher_thread() {
     let _ = std::thread::Builder::new()
         .name("ExplorerTags-GlassShmWatcher".to_string())
         .spawn(move || loop {
-            // Block on the named event (1000ms fallback when event is not created yet) — 0% idle CPU.
-            let signaled = wait_for_glass_update(1000);
+            // Block on the named event (10s fallback in idle, 500ms while diag capture is active) — 0% idle CPU.
+            let wait_ms = if crate::glass_diag::is_diag_active() {
+                500
+            } else {
+                10_000
+            };
+            let signaled = wait_for_glass_update(wait_ms);
             let changed = refresh_from_shm_if_changed() || signaled;
             crate::glass_diag::flush_if_expired();
             let cur_diag_seq = current_glass_payload().diag_seq;
@@ -2303,6 +2446,9 @@ pub fn start_glass_watcher_thread() {
                 crate::taskbar_glass::sync_all_taskbar_windows(true);
                 crate::tray_overflow_glass::sync_tray_overflow_window(true);
                 post_uwp_backdrop_sync();
+                if !is_glass_mode_active() {
+                    schedule_idle_trim();
+                }
             } else if is_glass_mode_active() {
                 // Recover a report published after the opening retry window,
                 // even if focus has already moved to another application.
@@ -2317,4 +2463,26 @@ pub fn start_glass_watcher_thread() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settingchange_filter_only_refreshes_wallpaper_on_spi_setdeskwallpaper() {
+        assert!(should_refresh_wallpaper_on_settingchange(0x0014, 0));
+        let env_wide: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let color_wide: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        assert!(!should_refresh_wallpaper_on_settingchange(
+            0,
+            env_wide.as_ptr() as isize
+        ));
+        assert!(!should_refresh_wallpaper_on_settingchange(
+            0,
+            color_wide.as_ptr() as isize
+        ));
+        assert!(!should_refresh_wallpaper_on_settingchange(0, 0));
+        assert!(!should_refresh_wallpaper_on_settingchange(0x002F, 0));
+    }
 }

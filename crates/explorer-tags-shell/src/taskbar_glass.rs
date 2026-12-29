@@ -33,7 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
 };
 
-use crate::explorer_glass::{current_glass_config, current_glass_payload, is_glass_mode_active};
+use crate::explorer_glass::{
+    current_glass_config, current_glass_payload, existing_shared_glass_ctx, handle_glass_error,
+    is_glass_mode_active, is_immersive_color_set_lparam, refresh_cached_theme, shared_glass_ctx,
+    should_refresh_wallpaper_on_settingchange,
+};
 use crate::safety::guard_hook;
 
 const TASKBAR_SUBCLASS_ID: usize = 0x4547_5442; // "EGTB"
@@ -92,12 +96,22 @@ fn queue_refresh(pending: &mut HashMap<isize, Refresh>, key: isize, kind: Refres
 static TB_DIAG_SNAPSHOTS: OnceLock<Mutex<HashMap<isize, String>>> = OnceLock::new();
 
 thread_local! {
-    static TB_GFX_CTX: RefCell<Option<GlassGraphicsContext>> = const { RefCell::new(None) };
     static TB_SURFACES: RefCell<HashMap<isize, GlassSurface>> = RefCell::new(HashMap::new());
     static TB_APPLIED_STATE: RefCell<HashMap<isize, (u64, bool, TaskbarVisualState, HighlightEdge)>> =
         RefCell::new(HashMap::new());
     static IN_TASKBAR_ACCENT_OP: Cell<bool> = const { Cell::new(false) };
     static IN_TB_OP: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn active_taskbar_surface_count() -> usize {
+    active_taskbars_lock()
+        .lock()
+        .map(|s| s.len())
+        .unwrap_or(0)
+}
+
+pub fn has_active_taskbar_glass() -> bool {
+    active_taskbar_surface_count() > 0
 }
 
 struct TbOpGuard;
@@ -308,6 +322,16 @@ pub fn classify_taskbar_state(
     }
 }
 
+#[inline]
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    slice.len() == bytes.len()
+        && slice
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == b as u16)
+}
+
 unsafe fn get_window_class(hwnd: HWND) -> String {
     let mut cls = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut cls);
@@ -326,8 +350,13 @@ unsafe fn is_taskbar_top_window(hwnd: HWND) -> bool {
     if pid != std::process::id() {
         return false;
     }
-    let cls = get_window_class(hwnd);
-    cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len <= 0 {
+        return false;
+    }
+    let slice = &cls[..len as usize];
+    utf16_eq_ascii(slice, "Shell_TrayWnd") || utf16_eq_ascii(slice, "Shell_SecondaryTrayWnd")
 }
 
 unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
@@ -389,17 +418,19 @@ unsafe extern "system" fn enum_monitor_windows_proc(hwnd: HWND, lparam: LPARAM) 
     if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
         return BOOL(1);
     }
-    let cls = get_window_class(hwnd);
-    if matches!(
-        cls.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "ExplorerGlassBackdropHost"
-            | "ExplorerGlassCaptionOverlay"
-    ) {
-        return BOOL(1);
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len > 0 {
+        let slice = &cls[..len as usize];
+        if utf16_eq_ascii(slice, "Progman")
+            || utf16_eq_ascii(slice, "WorkerW")
+            || utf16_eq_ascii(slice, "Shell_TrayWnd")
+            || utf16_eq_ascii(slice, "Shell_SecondaryTrayWnd")
+            || utf16_eq_ascii(slice, "ExplorerGlassBackdropHost")
+            || utf16_eq_ascii(slice, "ExplorerGlassCaptionOverlay")
+        {
+            return BOOL(1);
+        }
     }
     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if mon != state.target_monitor {
@@ -411,6 +442,21 @@ unsafe extern "system" fn enum_monitor_windows_proc(hwnd: HWND, lparam: LPARAM) 
         state.has_normal = true;
     }
     BOOL(1)
+}
+
+unsafe fn detect_taskbar_edge_only(tb_hwnd: HWND) -> HighlightEdge {
+    let _dpi = explorer_glass_core::DpiContextGuard::enter_pm_v2();
+    let hmon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut tb_rc = RECT::default();
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() && GetWindowRect(tb_hwnd, &mut tb_rc).is_ok() {
+        detect_taskbar_edge(tb_rc, mi.rcMonitor)
+    } else {
+        HighlightEdge::Top
+    }
 }
 
 unsafe fn evaluate_taskbar_state(tb_hwnd: HWND) -> (TaskbarVisualState, HighlightEdge) {
@@ -468,21 +514,16 @@ unsafe fn with_tb_surface_mut<F: FnOnce(&GlassGraphicsContext, &mut GlassSurface
     let Some(_op_guard) = TbOpGuard::try_enter() else {
         return;
     };
-    TB_GFX_CTX.with(|ctx_cell| {
-        let Ok(ctx_ref) = ctx_cell.try_borrow() else {
+    let Some(ctx_arc) = existing_shared_glass_ctx() else {
+        return;
+    };
+    TB_SURFACES.with(|map_cell| {
+        let Ok(mut map) = map_cell.try_borrow_mut() else {
             return;
         };
-        let Some(ctx) = ctx_ref.as_ref() else {
-            return;
-        };
-        TB_SURFACES.with(|map_cell| {
-            let Ok(mut map) = map_cell.try_borrow_mut() else {
-                return;
-            };
-            if let Some(surf) = map.get_mut(&key) {
-                f(ctx, surf);
-            }
-        });
+        if let Some(surf) = map.get_mut(&key) {
+            f(&ctx_arc, surf);
+        }
     });
 }
 
@@ -507,13 +548,11 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
             .with(|map| map.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
         if let Some(mut surf) = removed {
             IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
-            TB_GFX_CTX.with(|ctx_cell| {
-                if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                    if let Some(ctx) = ctx_ref.as_ref() {
-                        surf.detach(ctx);
-                    }
-                }
-            });
+            if let Some(ctx) = existing_shared_glass_ctx() {
+                surf.detach(&ctx);
+            } else {
+                surf.mark_target_destroyed();
+            }
             IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
             let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
@@ -526,63 +565,61 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
 
     let payload = current_glass_payload();
     let is_dark = crate::explorer_glass::cached_is_dark();
-    let (detected_state, edge) = evaluate_taskbar_state(hwnd);
+    let (detected_state, edge) = if payload.config.taskbar.per_state_profiles {
+        evaluate_taskbar_state(hwnd)
+    } else {
+        (TaskbarVisualState::Normal, detect_taskbar_edge_only(hwnd))
+    };
     let tb_state = payload
         .preview_taskbar_state
         .map(preview_state_from_u8)
         .unwrap_or(detected_state);
     let style = payload.config.taskbar_surface_style(tb_state, is_dark, edge);
+    let diag_active = crate::glass_diag::is_diag_active();
 
-    TB_GFX_CTX.with(|ctx_cell| {
-        if let Ok(mut ctx_mut) = ctx_cell.try_borrow_mut() {
-            if ctx_mut.is_none() {
-                if let Ok(ctx) = GlassGraphicsContext::new() {
-                    *ctx_mut = Some(ctx);
-                }
-            }
-        }
-        let Ok(ctx_ref) = ctx_cell.try_borrow() else {
-            return;
-        };
-        let Some(ctx) = ctx_ref.as_ref() else {
-            return;
-        };
+    let Some(ctx_arc) = shared_glass_ctx() else {
+        return;
+    };
+    let ctx: &GlassGraphicsContext = &ctx_arc;
 
-        let exists = TB_SURFACES
-            .with(|map_cell| map_cell.try_borrow().map(|m| m.contains_key(&key)).unwrap_or(false));
+    let exists = TB_SURFACES
+        .with(|map_cell| map_cell.try_borrow().map(|m| m.contains_key(&key)).unwrap_or(false));
 
-        if exists {
-            let applied = TB_APPLIED_STATE.with(|st| {
-                st.try_borrow()
-                    .ok()
-                    .and_then(|m| m.get(&key).copied())
-            });
-            let next_key = (payload.revision, is_dark, tb_state, edge);
-            if force_style || applied != Some(next_key) {
-                let config_changed = applied.map(|a| a.0) != Some(payload.revision);
-                let anim_ms = if config_changed || payload.preview_taskbar_state.is_some() {
-                    None
-                } else {
-                    Some(payload.config.taskbar.animation_ms)
-                };
-                IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
-                enable_taskbar_transparent_accent(hwnd);
-                IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
-                let mut backdrop_h = HWND::default();
-                let mut apply_err: Option<String> = None;
-                TB_SURFACES.with(|map_cell| {
-                    if let Ok(mut map) = map_cell.try_borrow_mut() {
-                        if let Some(surf) = map.get_mut(&key) {
-                            backdrop_h = surf.backdrop_hwnd();
-                            if let Err(e) = surf.apply_style(ctx, &style, anim_ms) {
-                                apply_err = Some(format!("apply_style:{e}"));
-                            }
-                            if let Err(e) = surf.ensure_z_order(ctx) {
-                                apply_err.get_or_insert_with(|| format!("z_order:{e}"));
-                            }
+    if exists {
+        let applied = TB_APPLIED_STATE.with(|st| {
+            st.try_borrow()
+                .ok()
+                .and_then(|m| m.get(&key).copied())
+        });
+        let next_key = (payload.revision, is_dark, tb_state, edge);
+        if force_style || applied != Some(next_key) {
+            let config_changed = applied.map(|a| a.0) != Some(payload.revision);
+            let anim_ms = if config_changed || payload.preview_taskbar_state.is_some() {
+                None
+            } else {
+                Some(payload.config.taskbar.animation_ms)
+            };
+            IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
+            enable_taskbar_transparent_accent(hwnd);
+            IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
+            let mut backdrop_h = HWND::default();
+            let mut apply_err: Option<String> = None;
+            TB_SURFACES.with(|map_cell| {
+                if let Ok(mut map) = map_cell.try_borrow_mut() {
+                    if let Some(surf) = map.get_mut(&key) {
+                        backdrop_h = surf.backdrop_hwnd();
+                        if let Err(e) = surf.apply_style(ctx, &style, anim_ms) {
+                            handle_glass_error(&e);
+                            apply_err = Some(format!("apply_style:{e}"));
+                        }
+                        if let Err(e) = surf.ensure_z_order(ctx) {
+                            handle_glass_error(&e);
+                            apply_err.get_or_insert_with(|| format!("z_order:{e}"));
                         }
                     }
-                });
+                }
+            });
+            if diag_active {
                 record_tb_diag(
                     hwnd,
                     backdrop_h,
@@ -593,27 +630,36 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                     &style,
                     apply_err.as_deref(),
                 );
-                TB_APPLIED_STATE.with(|st| {
-                    if let Ok(mut m) = st.try_borrow_mut() {
-                        m.insert(key, next_key);
-                    }
-                });
-            } else {
-                TB_SURFACES.with(|map_cell| {
-                    if let Ok(mut map) = map_cell.try_borrow_mut() {
-                        if let Some(surf) = map.get_mut(&key) {
-                            let _ = surf.ensure_z_order(ctx);
+            }
+            TB_APPLIED_STATE.with(|st| {
+                if let Ok(mut m) = st.try_borrow_mut() {
+                    m.insert(key, next_key);
+                }
+            });
+        } else {
+            TB_SURFACES.with(|map_cell| {
+                if let Ok(mut map) = map_cell.try_borrow_mut() {
+                    if let Some(surf) = map.get_mut(&key) {
+                        if let Err(e) = surf.ensure_z_order(ctx) {
+                            handle_glass_error(&e);
                         }
                     }
-                });
-            }
+                }
+            });
+        }
+        if payload.preview_taskbar_state.is_some() {
+            let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 1500, None);
         } else {
-            IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
-            let attached = GlassSurface::attach_taskbar(ctx, hwnd, &payload.capability, &style);
-            IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
-            match attached {
-                Ok(surf) => {
-                    let backdrop_h = surf.backdrop_hwnd();
+            let _ = KillTimer(hwnd, TB_STATE_TIMER_ID);
+        }
+    } else {
+        IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
+        let attached = GlassSurface::attach_taskbar(ctx, hwnd, &payload.capability, &style);
+        IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
+        match attached {
+            Ok(surf) => {
+                let backdrop_h = surf.backdrop_hwnd();
+                if diag_active {
                     record_tb_diag(
                         hwnd,
                         backdrop_h,
@@ -624,23 +670,28 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                         &style,
                         None,
                     );
-                    TB_SURFACES.with(|map_cell| {
-                        if let Ok(mut map) = map_cell.try_borrow_mut() {
-                            map.insert(key, surf);
-                        }
-                    });
-                    TB_APPLIED_STATE.with(|st| {
-                        if let Ok(mut m) = st.try_borrow_mut() {
-                            m.insert(key, (payload.revision, is_dark, tb_state, edge));
-                        }
-                    });
-                    if let Ok(mut set) = active_taskbars_lock().lock() {
-                        set.insert(key);
-                    }
-                    let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 1500, None);
-                    let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
                 }
-                Err(err) => {
+                TB_SURFACES.with(|map_cell| {
+                    if let Ok(mut map) = map_cell.try_borrow_mut() {
+                        map.insert(key, surf);
+                    }
+                });
+                TB_APPLIED_STATE.with(|st| {
+                    if let Ok(mut m) = st.try_borrow_mut() {
+                        m.insert(key, (payload.revision, is_dark, tb_state, edge));
+                    }
+                });
+                if let Ok(mut set) = active_taskbars_lock().lock() {
+                    set.insert(key);
+                }
+                if payload.preview_taskbar_state.is_some() {
+                    let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 1500, None);
+                }
+                let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
+            Err(err) => {
+                handle_glass_error(&err);
+                if diag_active {
                     let err_msg = format!("err:{err}");
                     record_tb_diag(
                         hwnd,
@@ -655,7 +706,7 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                 }
             }
         }
-    });
+    }
 }
 
 unsafe extern "system" fn taskbar_glass_subclass_proc(
@@ -689,6 +740,7 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
             }
 
             if umsg == WM_TIMER && wparam.0 == TB_STATE_TIMER_ID {
+                let _ = KillTimer(hwnd, TB_STATE_TIMER_ID);
                 sync_taskbar_on_ui_thread(hwnd, false);
                 return LRESULT(0);
             } else if umsg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
@@ -754,15 +806,25 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
                     let _ = surf.sync_window_geometry_opts(ctx, hwnd, refresh_z, false);
                 });
                 sync_taskbar_on_ui_thread(hwnd, false);
-            } else if umsg == WM_SETTINGCHANGE
-                || umsg == WM_THEMECHANGED
-                || umsg == WM_DWMCOMPOSITIONCHANGED
-            {
-                if umsg == WM_SETTINGCHANGE {
+            } else if umsg == WM_SETTINGCHANGE {
+                let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
+                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                if wp_changed {
                     with_tb_surface_mut(key, |ctx, surf| {
                         let _ = surf.refresh_wallpaper(ctx);
                     });
                 }
+                if theme_changed {
+                    refresh_cached_theme();
+                    TB_APPLIED_STATE.with(|st| {
+                        if let Ok(mut m) = st.try_borrow_mut() {
+                            m.remove(&key);
+                        }
+                    });
+                    sync_taskbar_on_ui_thread(hwnd, true);
+                }
+            } else if umsg == WM_THEMECHANGED || umsg == WM_DWMCOMPOSITIONCHANGED {
+                refresh_cached_theme();
                 TB_APPLIED_STATE.with(|st| {
                     if let Ok(mut m) = st.try_borrow_mut() {
                         m.remove(&key);
@@ -779,16 +841,9 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
                 let _ = TB_APPLIED_STATE
                     .with(|map| map.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
                 if let Some(mut surf) = removed {
-                    let mut detached = false;
-                    TB_GFX_CTX.with(|ctx_cell| {
-                        if let Ok(ctx_ref) = ctx_cell.try_borrow() {
-                            if let Some(ctx) = ctx_ref.as_ref() {
-                                surf.detach_on_destroy(ctx);
-                                detached = true;
-                            }
-                        }
-                    });
-                    if !detached {
+                    if let Some(ctx) = existing_shared_glass_ctx() {
+                        surf.detach_on_destroy(&ctx);
+                    } else {
                         surf.mark_target_destroyed();
                     }
                 }

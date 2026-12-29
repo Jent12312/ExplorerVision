@@ -46,6 +46,9 @@ struct CaptionScratchSurface {
     bits: *mut u8,
 }
 
+const PERSISTENT_MAX_W: i32 = 256;
+const PERSISTENT_MAX_H: i32 = 64;
+
 impl CaptionScratchSurface {
     unsafe fn create(w: i32, h: i32) -> Option<Self> {
         let w = w.clamp(32, 1024);
@@ -67,7 +70,10 @@ impl CaptionScratchSurface {
             ..Default::default()
         };
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0).ok()?;
+        let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
         if ptr.is_null() {
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -88,7 +94,9 @@ impl CaptionScratchSurface {
         if w <= self.width && h <= self.height {
             return true;
         }
-        if let Some(next) = Self::create(w.max(self.width), h.max(self.height)) {
+        let next_w = w.max(self.width).clamp(32, PERSISTENT_MAX_W);
+        let next_h = h.max(self.height).clamp(16, PERSISTENT_MAX_H);
+        if let Some(next) = Self::create(next_w, next_h) {
             *self = next;
             true
         } else {
@@ -115,6 +123,14 @@ impl Drop for CaptionScratchSurface {
 
 thread_local! {
     static CAPTION_DIB: RefCell<Option<CaptionScratchSurface>> = const { RefCell::new(None) };
+}
+
+pub fn release_thread_scratch() {
+    CAPTION_DIB.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
 }
 
 #[inline]
@@ -461,44 +477,54 @@ impl CaptionOverlayChild {
         };
 
         if self.last_state != Some(next_state) {
-            CAPTION_DIB.with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                if borrow.is_none() {
-                    *borrow = CaptionScratchSurface::create(w.max(128), h.max(32));
-                }
-                if let Some(surf) = borrow.as_mut() {
-                    if surf.ensure_size(w, h) {
-                        let stride_px = surf.width as usize;
-                        let slice = std::slice::from_raw_parts_mut(
-                            surf.bits,
-                            stride_px * (h as usize) * 4,
-                        );
-                        slice.fill(0);
-                        render_caption_buttons_bgra(slice, stride_px, next_state);
+            let paint_overlay = |surf: &mut CaptionScratchSurface| {
+                let stride_px = surf.width as usize;
+                let slice =
+                    std::slice::from_raw_parts_mut(surf.bits, stride_px * (h as usize) * 4);
+                slice.fill(0);
+                render_caption_buttons_bgra(slice, stride_px, next_state);
 
-                        let pt_dst = POINT { x: dst_x, y: dst_y };
-                        let sz = SIZE { cx: w, cy: h };
-                        let pt_src = POINT { x: 0, y: 0 };
-                        let blend = BLENDFUNCTION {
-                            BlendOp: AC_SRC_OVER as u8,
-                            BlendFlags: 0,
-                            SourceConstantAlpha: 255,
-                            AlphaFormat: AC_SRC_ALPHA as u8,
-                        };
-                        let _ = UpdateLayeredWindow(
-                            self.overlay_hwnd,
-                            None,
-                            Some(&pt_dst),
-                            Some(&sz),
-                            surf.dc,
-                            Some(&pt_src),
-                            COLORREF(0),
-                            Some(&blend),
-                            ULW_ALPHA,
+                let pt_dst = POINT { x: dst_x, y: dst_y };
+                let sz = SIZE { cx: w, cy: h };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    self.overlay_hwnd,
+                    None,
+                    Some(&pt_dst),
+                    Some(&sz),
+                    surf.dc,
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            };
+            if w > PERSISTENT_MAX_W || h > PERSISTENT_MAX_H {
+                if let Some(mut temp) = CaptionScratchSurface::create(w, h) {
+                    paint_overlay(&mut temp);
+                }
+            } else {
+                CAPTION_DIB.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    if borrow.is_none() {
+                        *borrow = CaptionScratchSurface::create(
+                            w.clamp(128, PERSISTENT_MAX_W),
+                            h.clamp(32, PERSISTENT_MAX_H),
                         );
                     }
-                }
-            });
+                    if let Some(surf) = borrow.as_mut() {
+                        if surf.ensure_size(w, h) {
+                            paint_overlay(surf);
+                        }
+                    }
+                });
+            }
             self.last_state = Some(next_state);
             self.last_pos = (dst_x, dst_y);
         } else if self.last_pos != (dst_x, dst_y) {
