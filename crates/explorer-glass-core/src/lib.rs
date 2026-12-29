@@ -25,10 +25,13 @@ pub use geometry::{
     compute_local_frame_rgn_rect, effective_corner_radius_px, is_thread_per_monitor_v2,
     noise_surface_bucket, rects_intersect, DpiContextGuard,
 };
-pub use graphics::{is_device_lost, GlassError, GlassGraphicsContext};
+pub use graphics::{is_device_lost, GlassError, GlassGraphicsContext, SHARED_NOISE_TILE_DIM};
 pub use noise::{generate_blue_noise_tile, NoiseTile};
 pub use surface::{
     disable_target_per_pixel_alpha, enable_target_per_pixel_alpha, enable_taskbar_transparent_accent,
     restore_taskbar_native_accent, GlassSurface, TargetTransparencyMode,
 };
-pub use wallpaper::CachedWallpaper;
+pub use wallpaper::{
+    collect_wallpaper_diag_lines, find_live_wallpaper_workerw, resolve_cached_wallpaper_for_rect,
+    CachedWallpaper, LiveWallpaperHost,
+};

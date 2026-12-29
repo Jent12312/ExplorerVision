@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -25,17 +25,21 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
     DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    EnumChildWindows, FindWindowExW, FindWindowW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, SystemParametersInfoW, MONITORINFOF_PRIMARY, SPI_GETDESKWALLPAPER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::graphics::{GlassError, GlassGraphicsContext};
@@ -179,6 +183,34 @@ pub fn compute_wallpaper_draw_rects(
                     bottom: dy0 + vis_h,
                 },
             ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWallpaperHost {
+    pub hwnd: HWND,
+    pub rect: RECT,
+}
+
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    fn enter_sta() -> Self {
+        // SAFETY: Initializing STA COM on the current thread for `IDesktopWallpaper` and WIC.
+        // `S_OK`/`S_FALSE` require a paired `CoUninitialize`; `RPC_E_CHANGED_MODE` means COM is already initialized as MTA.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -394,15 +426,175 @@ fn rect_overlap_area(a: RECT, b: RECT) -> i64 {
     }
 }
 
-fn match_monitor_paths(
+fn parse_cached_image_dims(path: &Path) -> Option<(i32, i32)> {
+    let fname = path.file_name()?.to_string_lossy();
+    let lower = fname.to_ascii_lowercase();
+    let rest = lower.strip_prefix("cachedimage_")?;
+    let mut parts = rest.split('_');
+    let w = parts.next()?.parse::<i32>().ok()?;
+    let h = parts.next()?.parse::<i32>().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn list_windows_cached_wallpapers() -> Vec<PathBuf> {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Themes")
+        .join("CachedFiles");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+/// Decodes a Windows `HKCU\Control Panel\Desktop\TranscodedImageCache*` binary blob into its UTF-16LE file path.
+pub fn decode_transcoded_image_cache_blob(blob: &[u8]) -> Option<PathBuf> {
+    const PATH_OFFSET: usize = 24;
+    if blob.len() <= PATH_OFFSET + 2 {
+        return None;
+    }
+    let tail = &blob[PATH_OFFSET..];
+    let mut u16s = Vec::with_capacity(tail.len() / 2);
+    for chunk in tail.as_chunks::<2>().0 {
+        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if code == 0 {
+            break;
+        }
+        u16s.push(code);
+    }
+    if u16s.is_empty() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&u16s);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn read_transcoded_image_cache_paths() -> Vec<PathBuf> {
+    let mut hkey = HKEY::default();
+    // SAFETY: Opening `HKCU\Control Panel\Desktop` read-only for `TranscodedImageCache_*` blobs.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Desktop"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+    };
+    if !opened {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for idx in 0..8u32 {
+        let name_wide: Vec<u16> = format!("TranscodedImageCache_{idx:03}\0")
+            .encode_utf16()
+            .collect();
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        // SAFETY: Querying byte length of binary registry value from an open key.
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        if !ok || size == 0 || size > 65_536 {
+            continue;
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: Reading binary registry value into appropriately sized `buf`.
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        if ok {
+            if let Some(p) = decode_transcoded_image_cache_blob(&buf[..(size as usize).min(buf.len())]) {
+                if p.is_file() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    // SAFETY: Closing key opened by `RegOpenKeyExW`.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+/// Resolves the best matching Windows `CachedImage_<W>_<H>_POS*.jpg` file for a monitor rect.
+pub fn resolve_cached_wallpaper_for_rect(mon_rc: RECT, cached_files: &[PathBuf]) -> Option<PathBuf> {
+    let mw = (mon_rc.right - mon_rc.left).max(1);
+    let mh = (mon_rc.bottom - mon_rc.top).max(1);
+
+    // 1. Exact resolution match first.
+    if let Some(exact) = cached_files
+        .iter()
+        .find(|p| parse_cached_image_dims(p) == Some((mw, mh)))
+    {
+        return Some(exact.clone());
+    }
+
+    // 2. Closest aspect ratio, tie-broken by smallest pixel dimension delta.
+    let target_aspect = (mw as f64) / (mh as f64);
+    cached_files
+        .iter()
+        .filter_map(|p| {
+            let (w, h) = parse_cached_image_dims(p)?;
+            let aspect_diff = (((w as f64) / (h as f64)) - target_aspect).abs();
+            let dim_delta = (w - mw).abs() + (h - mh).abs();
+            Some((aspect_diff, dim_delta, p))
+        })
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+        })
+        .map(|(_, _, p)| p.clone())
+}
+
+fn match_monitor_paths_with_fallbacks(
     active_rects: &[RECT],
     com_monitors: &[(RECT, Option<PathBuf>)],
+    cached_files: &[PathBuf],
+    transcoded_paths: &[PathBuf],
     default_path: Option<&PathBuf>,
 ) -> Vec<(RECT, Option<PathBuf>)> {
     active_rects
         .iter()
-        .map(|&arc| {
-            // Exact rect match first, then highest overlap area.
+        .enumerate()
+        .map(|(idx, &arc)| {
+            // Exact rect match first, then highest overlap area, then per-monitor cached/transcoded fallback.
             let exact = com_monitors
                 .iter()
                 .find(|(rc, _)| *rc == arc)
@@ -418,18 +610,243 @@ fn match_monitor_paths(
                         .max_by_key(|(area, _)| *area)
                         .and_then(|(_, p)| p)
                 })
+                .or_else(|| resolve_cached_wallpaper_for_rect(arc, cached_files))
+                .or_else(|| transcoded_paths.get(idx).cloned())
                 .or_else(|| default_path.cloned());
             (arc, path)
         })
         .collect()
 }
 
+#[cfg(test)]
+fn match_monitor_paths(
+    active_rects: &[RECT],
+    com_monitors: &[(RECT, Option<PathBuf>)],
+    default_path: Option<&PathBuf>,
+) -> Vec<(RECT, Option<PathBuf>)> {
+    match_monitor_paths_with_fallbacks(active_rects, com_monitors, &[], &[], default_path)
+}
+
+struct LiveChildScan {
+    explorer_pid: u32,
+    found_foreign_visible: bool,
+}
+
+unsafe extern "system" fn enum_live_wallpaper_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to a valid `LiveChildScan` for the synchronous `EnumChildWindows` call.
+    let state = unsafe { &mut *(lparam.0 as *mut LiveChildScan) };
+    // SAFETY: Checking visibility and owning PID of child windows inside a candidate `WorkerW`.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut child_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
+        if child_pid != 0 && child_pid != state.explorer_pid {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok()
+                && (rc.right - rc.left) >= 320
+                && (rc.bottom - rc.top) >= 240
+            {
+                state.found_foreign_visible = true;
+                return BOOL(0);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+/// Detects an active third-party live wallpaper `WorkerW` host (e.g., Wallpaper Engine, Lively Wallpaper)
+/// that sits behind desktop icons and owns a visible child window from a non-Explorer process.
+pub fn find_live_wallpaper_workerw() -> Option<LiveWallpaperHost> {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    // SAFETY: Enumerating top-level `WorkerW` windows and checking child ownership under PMv2.
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
+        let mut explorer_pid = 0u32;
+        if !progman.0.is_null() {
+            GetWindowThreadProcessId(progman, Some(&mut explorer_pid));
+        }
+        if explorer_pid == 0 {
+            explorer_pid = std::process::id();
+        }
+
+        let mut best: Option<(i64, LiveWallpaperHost)> = None;
+        let mut cur = HWND::default();
+        for _ in 0..128 {
+            let Ok(next) = FindWindowExW(None, cur, w!("WorkerW"), None) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            cur = next;
+            if !IsWindow(next).as_bool() || !IsWindowVisible(next).as_bool() {
+                continue;
+            }
+            // Skip the WorkerW hosting SHELLDLL_DefView (desktop icons layer).
+            if FindWindowExW(next, None, w!("SHELLDLL_DefView"), None)
+                .ok()
+                .is_some_and(|h| !h.0.is_null())
+            {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(next, &mut rc).is_err() {
+                continue;
+            }
+            let w = (rc.right - rc.left) as i64;
+            let h = (rc.bottom - rc.top) as i64;
+            if w < 320 || h < 240 {
+                continue;
+            }
+            let mut scan = LiveChildScan {
+                explorer_pid,
+                found_foreign_visible: false,
+            };
+            let _ = EnumChildWindows(
+                next,
+                Some(enum_live_wallpaper_child_proc),
+                LPARAM(&mut scan as *mut LiveChildScan as isize),
+            );
+            if scan.found_foreign_visible {
+                let area = w * h;
+                if best.is_none_or(|(best_area, _)| area > best_area) {
+                    best = Some((area, LiveWallpaperHost { hwnd: next, rect: rc }));
+                }
+            }
+        }
+        best.map(|(_, host)| host)
+    }
+}
+
+unsafe extern "system" fn enum_monitor_diag_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points to a valid `Vec<String>` during `EnumDisplayMonitors`.
+    let lines = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Querying monitor bounds and per-monitor DPI for diagnostic logging.
+    unsafe {
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let rc = mi.rcMonitor;
+            lines.push(format!(
+                "  monitor rect=({},{})..({},{}) {}x{} dpi={}x{} primary={}",
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                dpi_x,
+                dpi_y,
+                primary
+            ));
+        }
+    }
+    BOOL(1)
+}
+
+/// Collects multi-monitor display, `IDesktopWallpaper`, cached-files, and live `WorkerW` diagnostics.
+pub fn collect_wallpaper_diag_lines(virtual_rect: RECT) -> Vec<String> {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    let _com = ComInitGuard::enter_sta();
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "virtual_rect=({},{})..({},{}) {}x{}",
+        virtual_rect.left,
+        virtual_rect.top,
+        virtual_rect.right,
+        virtual_rect.bottom,
+        virtual_rect.right - virtual_rect.left,
+        virtual_rect.bottom - virtual_rect.top
+    ));
+    // SAFETY: Synchronous monitor enumeration passing stack `Vec<String>`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_diag_proc),
+            LPARAM(&mut lines as *mut Vec<String> as isize),
+        );
+    }
+    let reg_pos = read_registry_wallpaper_position();
+    lines.push(format!("registry_wallpaper_position={reg_pos:?}"));
+
+    // SAFETY: Querying `IDesktopWallpaper` COM diagnostics inside STA guard.
+    unsafe {
+        match CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
+            Ok(wp) => {
+                let pos = wp.GetPosition().map(WallpaperPosition::from).ok();
+                let count = wp.GetMonitorDevicePathCount().unwrap_or(0);
+                lines.push(format!(
+                    "IDesktopWallpaper: ok pos={pos:?} monitor_count={count}"
+                ));
+                for idx in 0..count {
+                    let Ok(mon_id) = wp.GetMonitorDevicePathAt(idx) else {
+                        continue;
+                    };
+                    let _mon_guard = CoTaskPwstr(mon_id);
+                    let rc = wp.GetMonitorRECT(PCWSTR(mon_id.0)).ok();
+                    let raw_path = wp
+                        .GetWallpaper(PCWSTR(mon_id.0))
+                        .ok()
+                        .and_then(|p| CoTaskPwstr(p).to_string_nonempty());
+                    let exists = raw_path
+                        .as_deref()
+                        .is_some_and(|s| Path::new(s).is_file());
+                    lines.push(format!(
+                        "  com_mon[{idx}] rect={rc:?} exists={exists} path={raw_path:?}"
+                    ));
+                }
+            }
+            Err(err) => {
+                lines.push(format!("IDesktopWallpaper: err=0x{:08X} ({err})", err.code().0 as u32));
+            }
+        }
+    }
+
+    let cached = list_windows_cached_wallpapers();
+    lines.push(format!("cached_files_count={}", cached.len()));
+    for p in cached.iter().take(8) {
+        if let Some(name) = p.file_name() {
+            lines.push(format!("  cached_file={}", name.to_string_lossy()));
+        }
+    }
+    let transcoded = read_transcoded_image_cache_paths();
+    lines.push(format!("transcoded_cache_paths_count={}", transcoded.len()));
+    for p in transcoded.iter().take(8) {
+        lines.push(format!("  transcoded_path={}", p.display()));
+    }
+    match find_live_wallpaper_workerw() {
+        Some(live) => lines.push(format!(
+            "live_wallpaper_workerw=0x{:X} rect=({},{})..({},{})",
+            live.hwnd.0 as usize, live.rect.left, live.rect.top, live.rect.right, live.rect.bottom
+        )),
+        None => lines.push("live_wallpaper_workerw=none".to_string()),
+    }
+    lines
+}
+
 fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout {
     let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    let _com = ComInitGuard::enter_sta();
     // SAFETY: Querying system desktop background color via `GetSysColor(COLOR_DESKTOP)`.
     let fallback_bg = colorref_to_d2d(COLORREF(unsafe { GetSysColor(COLOR_DESKTOP) }));
     let reg_pos = read_registry_wallpaper_position();
     let active_rects = deduplicate_monitor_rects(enumerate_active_monitor_rects());
+    let cached_files = list_windows_cached_wallpapers();
+    let transcoded_paths = read_transcoded_image_cache_paths();
 
     // SAFETY: Querying Windows `IDesktopWallpaper` COM interface for per-monitor wallpaper paths and rects.
     let com_layout = unsafe {
@@ -482,10 +899,23 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
         let monitors = if active_rects.is_empty() {
             com_monitors
                 .into_iter()
-                .map(|(rc, p)| (rc, p.or_else(|| default_path.clone())))
+                .enumerate()
+                .map(|(idx, (rc, p))| {
+                    let resolved = p
+                        .or_else(|| resolve_cached_wallpaper_for_rect(rc, &cached_files))
+                        .or_else(|| transcoded_paths.get(idx).cloned())
+                        .or_else(|| default_path.clone());
+                    (rc, resolved)
+                })
                 .collect()
         } else {
-            match_monitor_paths(&active_rects, &com_monitors, default_path.as_ref())
+            match_monitor_paths_with_fallbacks(
+                &active_rects,
+                &com_monitors,
+                &cached_files,
+                &transcoded_paths,
+                default_path.as_ref(),
+            )
         };
         return DesktopWallpaperLayout {
             bg_color: bg,
@@ -498,7 +928,13 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
     let monitors = if reg_pos == WallpaperPosition::Span || active_rects.is_empty() {
         vec![(virtual_rect, fb)]
     } else {
-        active_rects.into_iter().map(|rc| (rc, fb.clone())).collect()
+        match_monitor_paths_with_fallbacks(
+            &active_rects,
+            &[],
+            &cached_files,
+            &transcoded_paths,
+            fb.as_ref(),
+        )
     };
 
     DesktopWallpaperLayout {
@@ -509,6 +945,7 @@ fn query_desktop_wallpaper_layout(virtual_rect: RECT) -> DesktopWallpaperLayout 
 }
 
 fn decode_image_pbgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let _com = ComInitGuard::enter_sta();
     let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
     wide.push(0);
 
@@ -590,7 +1027,7 @@ pub fn build_wallpaper_surface(
     let vx = virtual_rect.left as f32;
     let vy = virtual_rect.top as f32;
 
-    ctx.draw_surface(&surface, |dc| {
+    let draw_res = ctx.draw_surface(&surface, |dc| {
         // SAFETY: Inside active D2D1 `BeginDraw`/`EndDraw` transaction on `surface`.
         unsafe {
             dc.Clear(Some(&bg_color));
@@ -679,7 +1116,10 @@ pub fn build_wallpaper_surface(
             }
         }
         Ok(())
-    })?;
+    });
+    // Release decoded CPU pixel buffers immediately after uploading to GPU.
+    drop(decoded_cache);
+    draw_res?;
 
     Ok(CachedWallpaper {
         surface,
@@ -829,5 +1269,65 @@ mod tests {
         assert_eq!((src_ctr.right, src_ctr.bottom), (800.0, 600.0));
         assert!((dst_ctr.left - 560.0).abs() < 0.1);
         assert!((dst_ctr.top - 240.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_resolve_cached_wallpaper_matches_monitor_resolution() {
+        let cached_files = vec![
+            PathBuf::from(r"C:\Themes\CachedFiles\CachedImage_1920_1080_POS4.jpg"),
+            PathBuf::from(r"C:\Themes\CachedFiles\CachedImage_1366_768_POS4.jpg"),
+        ];
+        let mon_fhd = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let mon_hd = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768,
+        };
+        assert_eq!(
+            resolve_cached_wallpaper_for_rect(mon_fhd, &cached_files),
+            Some(cached_files[0].clone())
+        );
+        assert_eq!(
+            resolve_cached_wallpaper_for_rect(mon_hd, &cached_files),
+            Some(cached_files[1].clone())
+        );
+    }
+
+    #[test]
+    fn test_missing_source_path_uses_per_monitor_cached_fallback_without_span_stretch() {
+        let mon1 = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mon2 = RECT {
+            left: 1920,
+            top: 0,
+            right: 3286,
+            bottom: 768,
+        };
+        let cached = vec![
+            PathBuf::from(r"C:\Themes\CachedFiles\CachedImage_1920_1080_POS4.jpg"),
+            PathBuf::from(r"C:\Themes\CachedFiles\CachedImage_1366_768_POS4.jpg"),
+        ];
+        let default_path = PathBuf::from(r"C:\Themes\TranscodedWallpaper");
+        // Monitor 1 has a valid COM path; monitor 2's original file was deleted (None in com_monitors).
+        let mon1_src = PathBuf::from(r"D:\Wallpapers\mon1.png");
+        let matched = match_monitor_paths_with_fallbacks(
+            &[mon1, mon2],
+            &[(mon1, Some(mon1_src.clone())), (mon2, None)],
+            &cached,
+            &[],
+            Some(&default_path),
+        );
+        assert_eq!(matched[0], (mon1, Some(mon1_src)));
+        assert_eq!(matched[1], (mon2, Some(cached[1].clone())));
     }
 }
