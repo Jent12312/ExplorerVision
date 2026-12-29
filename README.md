@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.4.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.4.1" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -17,7 +17,7 @@
   &nbsp;·&nbsp;
   <a href="README.ru.md">Русский</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.0/ExplorerVision_Setup_v2.4.0.exe">Download Installer (v2.4.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.1/ExplorerVision_Setup_v2.4.1.exe">Download Installer (v2.4.1)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp;
@@ -34,17 +34,18 @@
 
 ![File Explorer with textured glass](docs/screenshots/explorer-glass.png)
 
-## What's new in 2.4.0
+## What's new in 2.4.1
 
-Open **Glass & Optics → Start, Search and Tray** in the tray app. In Glass mode, you can turn blur on or off separately for Start, Search, and the hidden tray icons panel. They share the main blur, tint, grain, and edge highlight settings.
+- **Idle memory & performance overhaul:** unified process-wide D3D11/D2D1/DComp graphics context with idle `IDXGIDevice3::Trim`, shared 512×512 noise tile, 9-slice window rim, bounded GDI scratch buffers, event-driven FX shared memory, bounded 4-worker IPC pool, and zero steady-state background polling.
+- **Rounded corners for Start and Search:** hardware anti-aliased `Windows.UI.Composition` clipping synchronized with the global corner radius in **Glass & Optics**.
+- **Size column right after Name:** moves `System.Size` to the 2nd column across all 10 Explorer folder templates (default-checked in the installer, toggleable in **Folder Sizes** with a confirmed **Apply to open folders** action).
+- **Multi-monitor desktop fix:** per-monitor wallpapers (`CachedFiles` / `TranscodedImageCache_*` + live `WorkerW` support) and 1:1 `#147` desktop icon alignment across mixed DPI and negative monitor coordinates. [All changes since v2.4.0](CHANGELOG.md)
 
-This release fixes the black Search background, an overlay covering Start tiles, and a taskbar that could stay transparent after disabling glass. [All changes since v2.3.1](CHANGELOG.md)
-
-> The new effects were tested on Windows 10 22H2. Availability depends on the Windows shell components. Search supports `SearchApp.exe` and `SearchUI.exe`. The `SearchHost.exe` variant is currently unsupported.
+> Start/Search glass effects were tested on Windows 10 22H2 (`StartMenuExperienceHost.exe`, `SearchApp.exe`, `SearchUI.exe`). The `SearchHost.exe` variant is currently unsupported.
 
 ## Installation & Upgrade
 
-1. Download [ExplorerVision_Setup_v2.4.0.exe](https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.0/ExplorerVision_Setup_v2.4.0.exe). The [release page](https://github.com/Jent12312/ExplorerVision/releases/tag/v2.4.0) includes `SHA256SUMS.txt` for verification.
+1. Download [ExplorerVision_Setup_v2.4.1.exe](https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.1/ExplorerVision_Setup_v2.4.1.exe). The [release page](https://github.com/Jent12312/ExplorerVision/releases/tag/v2.4.1) includes `SHA256SUMS.txt` for verification.
 2. Finish any file transfers before restarting Explorer. Run the installer over your existing version to keep your tags and preferences.
 3. Leave the folder view reset option unchecked to preserve custom columns and sorting. If Start or Search still uses the previous version, sign out of Windows and back in.
 4. Click the ExplorerVision tray icon to open settings. Check for updates under **System**.

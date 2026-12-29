@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { StudioTheme } from "kit/tokens.slint";
-import { StudioButton, StudioCard, StudioSwitch, StudioSlider, AiryBadge } from "kit/controls.slint";
+import { StudioButton, StudioCard, StudioSwitch, AiryBadge } from "kit/controls.slint";
 
 export component ExplorerView inherits ScrollView {
     in-out property <bool> fx-folder-size-enabled: true;
@@ -8,6 +8,10 @@ export component ExplorerView inherits ScrollView {
     in-out property <bool> fx-include-network: false;
     in-out property <bool> fx-include-system: false;
     in-out property <bool> fx-mix-sort: false;
+    in-out property <bool> fx-size-after-name: true;
+    in-out property <bool> fx-columns-confirm-pending: false;
+    in property <bool> fx-columns-apply-busy: false;
+    in property <string> fx-columns-status-text: "";
 
     in property <string> everything-status-text: "Проверка Everything...";
     in property <string> native-hooks-status-text: "Подготовка встроенных перехватов...";
@@ -15,6 +19,7 @@ export component ExplorerView inherits ScrollView {
     callback fx-config-changed();
     callback clear-size-cache-clicked();
     callback attach-explorer-hooks-clicked();
+    callback apply-columns-to-open-folders-clicked();
 
     VerticalLayout {
         width: max(320px, parent.visible-width);
@@ -144,6 +149,84 @@ export component ExplorerView inherits ScrollView {
                             compact: true;
                             destructive: true;
                             clicked => { clear-size-cache-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Порядок столбцов Проводника
+        StudioCard {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Text {
+                    text: "Порядок столбцов в Проводнике";
+                    font-family: StudioTheme.font-ui;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: StudioTheme.text-primary;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+
+                StudioSwitch {
+                    text: "Показывать колонку «Размер» сразу после «Имя»";
+                    description: "Перемещает столбец «Размер» на 2-е место во всех 10 шаблонах папок Проводника.";
+                    checked <=> fx-size-after-name;
+                    toggled(val) => { fx-config-changed(); }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: StudioTheme.border-subtle;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: fx-columns-status-text != ""
+                            ? fx-columns-status-text
+                            : "Сбросит кэш видов папок (Bags/BagMRU) и перезапустит Проводник Windows — открытые окна Проводника закроются, панель задач моргнёт на 1–2 сек.";
+                        font-family: StudioTheme.font-ui;
+                        font-size: 11px;
+                        color: StudioTheme.text-muted;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                    }
+
+                    if !fx-columns-confirm-pending : HorizontalLayout {
+                        alignment: start;
+
+                        StudioButton {
+                            text: fx-columns-apply-busy ? "Применение..." : "Применить к открытым папкам";
+                            compact: true;
+                            enabled: !fx-columns-apply-busy;
+                            clicked => { fx-columns-confirm-pending = true; }
+                        }
+                    }
+
+                    if fx-columns-confirm-pending : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        StudioButton {
+                            text: "Подтвердить перезапуск Проводника?";
+                            compact: true;
+                            destructive: true;
+                            enabled: !fx-columns-apply-busy;
+                            clicked => {
+                                fx-columns-confirm-pending = false;
+                                apply-columns-to-open-folders-clicked();
+                            }
+                        }
+
+                        StudioButton {
+                            text: "Отмена";
+                            compact: true;
+                            clicked => { fx-columns-confirm-pending = false; }
                         }
                     }
                 }

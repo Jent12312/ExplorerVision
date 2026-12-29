@@ -77,7 +77,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> autostart-enabled: false;
     in-out property <bool> quicklook-enabled: true;
     in-out property <bool> auto-check-updates: true;
-    in property <string> app-version-text: "v2.4.0";
+    in property <string> app-version-text: "v2.4.1";
     in property <bool> update-checking: false;
     in property <bool> update-available: false;
     in property <bool> update-downloading: false;
@@ -93,6 +93,10 @@ export component SettingsWindow inherits Window {
     in-out property <bool> fx-include-network: false;
     in-out property <bool> fx-include-system: false;
     in-out property <bool> fx-mix-sort: false;
+    in-out property <bool> fx-size-after-name: true;
+    in-out property <bool> fx-columns-confirm-pending: false;
+    in-out property <bool> fx-columns-apply-busy: false;
+    in-out property <string> fx-columns-status-text: "";
     in-out property <string> everything-status-text: "Проверка Everything...";
     in-out property <string> native-hooks-status-text: "Подготовка встроенных перехватов...";
 
@@ -157,6 +161,7 @@ export component SettingsWindow inherits Window {
     callback fx-config-changed();
     callback clear-size-cache-clicked();
     callback attach-explorer-hooks-clicked();
+    callback apply-columns-to-open-folders-clicked();
     callback glass-mode-selected(int);
     callback glass-config-changed();
     callback glass-tint-theme-switched(int);
@@ -239,7 +244,7 @@ export component SettingsWindow inherits Window {
                                 }
 
                                 AiryBadge {
-                                    text: "2.3";
+                                    text: "2.4.1";
                                     y: (parent.height - self.height) / 2;
                                 }
                             }
@@ -601,11 +606,16 @@ export component SettingsWindow inherits Window {
                         fx-include-network <=> root.fx-include-network;
                         fx-include-system <=> root.fx-include-system;
                         fx-mix-sort <=> root.fx-mix-sort;
+                        fx-size-after-name <=> root.fx-size-after-name;
+                        fx-columns-confirm-pending <=> root.fx-columns-confirm-pending;
+                        fx-columns-apply-busy: root.fx-columns-apply-busy;
+                        fx-columns-status-text: root.fx-columns-status-text;
                         everything-status-text: root.everything-status-text;
                         native-hooks-status-text: root.native-hooks-status-text;
                         fx-config-changed => { root.fx-config-changed(); }
                         clear-size-cache-clicked => { root.clear-size-cache-clicked(); }
                         attach-explorer-hooks-clicked => { root.attach-explorer-hooks-clicked(); }
+                        apply-columns-to-open-folders-clicked => { root.apply-columns-to-open-folders-clicked(); }
                     }
 
                     if active-tab == 4 : SystemView {

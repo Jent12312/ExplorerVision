@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.4.0" /></a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/latest"><img src="https://img.shields.io/github/v/release/Jent12312/ExplorerVision?style=flat-square&color=7C3AED&label=Version" alt="Version 2.4.1" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml"><img src="https://github.com/Jent12312/ExplorerVision/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Jent12312/ExplorerVision/releases"><img src="https://img.shields.io/github/downloads/Jent12312/ExplorerVision/total?style=flat-square&color=7C3AED&label=Downloads" alt="Downloads" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust" alt="Rust 2021" /></a>
@@ -17,7 +17,7 @@
   &nbsp;·&nbsp;
   <strong>Русский</strong>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.0/ExplorerVision_Setup_v2.4.0.exe">Скачать установщик (v2.4.0)</a>
+  <a href="https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.1/ExplorerVision_Setup_v2.4.1.exe">Скачать установщик (v2.4.1)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Журнал изменений</a>
   &nbsp;·&nbsp;
@@ -34,17 +34,18 @@
 
 ![Стекло в Проводнике Windows](docs/screenshots/explorer-glass.png)
 
-## Что нового в 2.4.0
+## Что нового в 2.4.1
 
-В настройках откройте **Стекло и оптика → Пуск, Поиск и Трей**. В режиме «Стекло» можно независимо включать размытие меню «Пуск», поиска и панели скрытых значков. Эти окна используют общие параметры тонировки, зерна, размытия и подсветки края.
+- **Оптимизация памяти и производительности в простое:** единый процессный GPU-контекст `D3D11`/`D2D1`/`DComp` с `IDXGIDevice3::Trim`, общий 512×512 тайл шума, 9-slice кромка, ограниченные GDI-буферы, событийный shared memory FX, ограниченный пул из 4 IPC-воркеров и отказ от фонового поллинга.
+- **Скругление углов для «Пуска» и «Поиска»:** аппаратное сглаженное скругление через `Windows.UI.Composition`, наследующее общий радиус из **Стекло и оптика**.
+- **Колонка «Размер» сразу после «Имя»:** перенос `System.Size` на 2-ю позицию во всех 10 шаблонах папок Проводника (опция в установщике + переключатель и кнопка **«Применить к открытым папкам»** в настройках).
+- **Исправление второго монитора:** индивидуальные обои для каждого монитора (`CachedFiles` / `TranscodedImageCache_*` и живые обои `WorkerW`) и точное 1:1 выравнивание иконок рабочего стола при смешанном DPI и отрицательных координатах. [Все изменения с v2.4.0](CHANGELOG.md)
 
-В этой версии исправлены чёрный фон поиска, перекрытие плиток «Пуска» и прозрачная панель задач после отключения эффекта. [Все изменения с v2.3.1](CHANGELOG.md)
-
-> Новые эффекты проверены на Windows 10 22H2. Поддержка зависит от компонентов оболочки Windows. Для поиска поддерживаются `SearchApp.exe` и `SearchUI.exe`. Вариант `SearchHost.exe` пока не поддерживается.
+> Эффекты «Пуска» и поиска проверены на Windows 10 22H2 (`StartMenuExperienceHost.exe`, `SearchApp.exe`, `SearchUI.exe`). Вариант `SearchHost.exe` пока не поддерживается.
 
 ## Установка и обновление
 
-1. Скачайте [ExplorerVision_Setup_v2.4.0.exe](https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.0/ExplorerVision_Setup_v2.4.0.exe). Для проверки файла на [странице выпуска](https://github.com/Jent12312/ExplorerVision/releases/tag/v2.4.0) есть `SHA256SUMS.txt`.
+1. Скачайте [ExplorerVision_Setup_v2.4.1.exe](https://github.com/Jent12312/ExplorerVision/releases/download/v2.4.1/ExplorerVision_Setup_v2.4.1.exe). Для проверки файла на [странице выпуска](https://github.com/Jent12312/ExplorerVision/releases/tag/v2.4.1) есть `SHA256SUMS.txt`.
 2. Завершите копирование файлов перед перезапуском Проводника. Запустите установщик поверх предыдущей версии. Настройки и теги сохранятся.
 3. Оставьте сброс представлений папок выключенным, если хотите сохранить текущие столбцы и сортировку. Чтобы применить новый модуль к уже открывавшимся системным окнам, при необходимости выйдите из сеанса Windows и войдите снова.
 4. Щёлкните по значку ExplorerVision в трее. Обновления доступны в разделе **Система**.

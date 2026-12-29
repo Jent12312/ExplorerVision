@@ -66,6 +66,8 @@ pub struct ExplorerFxConfig {
     pub io_load: IoLoadProfile,
     pub folder_sizes_in_system_column: bool,
     pub mix_folders_when_sorting: bool,
+    #[serde(default = "default_true")]
+    pub size_column_after_name: bool,
     pub theme_mode: String, // "auto" | "dark" | "light"
     #[serde(default = "default_accent_preset")]
     pub accent_preset: String, // "violet" | "system" | "cyan" | "emerald" | "graphite"
@@ -99,6 +101,7 @@ impl Default for ExplorerFxConfig {
             io_load: IoLoadProfile::Low,
             folder_sizes_in_system_column: true,
             mix_folders_when_sorting: false,
+            size_column_after_name: true,
             theme_mode: "auto".to_string(),
             accent_preset: default_accent_preset(),
             auto_check_updates: true,
@@ -114,6 +117,7 @@ impl ExplorerFxConfig {
     pub fn load() -> Self {
         let path = Self::storage_path();
         let _guard = NamedMutexGuard::acquire(FX_MUTEX_NAME, 3000);
+        let reg_size_after_name = explorer_tags_core::read_size_column_after_name_pref();
         if path.is_file() {
             if let Ok(text) = fs::read_to_string(&path) {
                 if let Ok(mut cfg) = serde_json::from_str::<ExplorerFxConfig>(&text) {
@@ -124,11 +128,15 @@ impl ExplorerFxConfig {
                     cfg.zebra_stripes = false;
                     cfg.active_opacity = cfg.active_opacity.clamp(30, 100);
                     cfg.inactive_opacity = cfg.inactive_opacity.clamp(30, 100);
+                    cfg.size_column_after_name = reg_size_after_name;
                     return cfg;
                 }
             }
         }
-        Self::default()
+        Self {
+            size_column_after_name: reg_size_after_name,
+            ..Self::default()
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -321,6 +329,7 @@ pub fn update_config(mut new_cfg: ExplorerFxConfig) {
     new_cfg.active_opacity = new_cfg.active_opacity.clamp(30, 100);
     new_cfg.inactive_opacity = new_cfg.inactive_opacity.clamp(30, 100);
     let _ = new_cfg.save();
+    let _ = explorer_tags_core::publish_fx_snapshot(&new_cfg.to_snapshot());
     sync_fx_atomics(&new_cfg);
 
     {
@@ -828,5 +837,12 @@ mod tests {
         assert!(is_explorer_frame_class_utf16(&cab));
         assert!(is_explorer_frame_class_utf16(&exp));
         assert!(!is_explorer_frame_class_utf16(&other));
+    }
+
+    #[test]
+    fn test_legacy_fx_json_defaults_size_column_after_name_to_true() {
+        let legacy_json = r#"{"folder_size_enabled":true,"mix_folders_when_sorting":false}"#;
+        let cfg: ExplorerFxConfig = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert!(cfg.size_column_after_name);
     }
 }

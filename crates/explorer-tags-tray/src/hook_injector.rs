@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use explorer_tags_core::{
@@ -62,6 +63,50 @@ pub struct NativeHooksStatus {
 static LAST_STATUS: OnceLock<Mutex<NativeHooksStatus>> = OnceLock::new();
 static WATCHER_ONCE: Once = Once::new();
 static UWP_ATTACHED_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+static WATCHER_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static GLASS_TARGET_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GLASS_TARGET_START: AtomicBool = AtomicBool::new(false);
+static GLASS_TARGET_SEARCH: AtomicBool = AtomicBool::new(false);
+
+fn watcher_wake() -> &'static (Mutex<bool>, Condvar) {
+    WATCHER_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+pub fn trigger_immediate_reattach() {
+    let (lock, cvar) = watcher_wake();
+    if let Ok(mut pending) = lock.lock() {
+        *pending = true;
+        cvar.notify_all();
+    }
+}
+
+pub fn notify_glass_targets_changed(glass_active: bool, start_enabled: bool, search_enabled: bool) {
+    GLASS_TARGET_ACTIVE.store(glass_active, Ordering::Release);
+    GLASS_TARGET_START.store(start_enabled, Ordering::Release);
+    GLASS_TARGET_SEARCH.store(search_enabled, Ordering::Release);
+    trigger_immediate_reattach();
+}
+
+fn wait_for_watcher_wakeup(timeout: Duration) -> bool {
+    let (lock, cvar) = watcher_wake();
+    let Ok(mut pending) = lock.lock() else {
+        std::thread::sleep(timeout);
+        return false;
+    };
+    if *pending {
+        *pending = false;
+        return true;
+    }
+    let Ok((mut guard, _)) = cvar.wait_timeout_while(pending, timeout, |p| !*p) else {
+        return false;
+    };
+    if *guard {
+        *guard = false;
+        true
+    } else {
+        false
+    }
+}
 
 fn uwp_attached_pids() -> &'static Mutex<HashSet<u32>> {
     UWP_ATTACHED_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -668,42 +713,56 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     WATCHER_ONCE.call_once(|| {
+        let initial_cfg = load_glass_config();
+        let initial_active =
+            initial_cfg.mode == explorer_glass_core::ExplorerBackdropMode::Glass;
+        GLASS_TARGET_ACTIVE.store(initial_active, Ordering::Release);
+        GLASS_TARGET_START.store(initial_cfg.shell_surfaces.start_menu, Ordering::Release);
+        GLASS_TARGET_SEARCH.store(initial_cfg.shell_surfaces.search, Ordering::Release);
+
         let _ = std::thread::Builder::new()
             .name("ExplorerTags-HookWatcher".to_string())
             .spawn(move || {
                 let mut st = attach_to_all_explorers(true);
-                let glass_cfg = load_glass_config();
-                if glass_cfg.mode == explorer_glass_core::ExplorerBackdropMode::Glass {
+                if GLASS_TARGET_ACTIVE.load(Ordering::Acquire) {
                     attach_to_uwp_shell_hosts(
-                        glass_cfg.shell_surfaces.start_menu,
-                        glass_cfg.shell_surfaces.search,
+                        GLASS_TARGET_START.load(Ordering::Acquire),
+                        GLASS_TARGET_SEARCH.load(Ordering::Acquire),
                     );
                 }
                 on_status_updated();
                 let mut last_full_scan = std::time::Instant::now();
 
                 loop {
-                    std::thread::sleep(Duration::from_secs(1));
+                    let woken = wait_for_watcher_wakeup(Duration::from_secs(8));
 
-                    let cfg_now = load_glass_config();
-                    if cfg_now.mode == explorer_glass_core::ExplorerBackdropMode::Glass
-                        && (cfg_now.shell_surfaces.start_menu || cfg_now.shell_surfaces.search)
-                    {
-                        attach_to_uwp_shell_hosts(
-                            cfg_now.shell_surfaces.start_menu,
-                            cfg_now.shell_surfaces.search,
-                        );
-                    }
-
-                    let pids = list_explorer_pids();
-                    let all_alive = !st.attached_pids.is_empty()
-                        && st.attached_pids.iter().all(|&pid| is_pid_alive(pid));
-                    let has_new_pid = pids.iter().any(|pid| !st.attached_pids.contains(pid));
+                    let glass_active = GLASS_TARGET_ACTIVE.load(Ordering::Acquire);
+                    let start_en = GLASS_TARGET_START.load(Ordering::Acquire);
+                    let search_en = GLASS_TARGET_SEARCH.load(Ordering::Acquire);
                     let periodic_due = last_full_scan.elapsed() >= Duration::from_secs(30);
 
-                    if !all_alive || has_new_pid || periodic_due {
+                    if glass_active && (start_en || search_en) {
+                        let live_uwp_count = if let Ok(mut seen) = uwp_attached_pids().lock() {
+                            seen.retain(|&pid| is_pid_alive(pid));
+                            seen.len()
+                        } else {
+                            0
+                        };
+                        let expected_uwp = usize::from(start_en) + usize::from(search_en);
+                        if woken || live_uwp_count < expected_uwp || periodic_due {
+                            attach_to_uwp_shell_hosts(start_en, search_en);
+                        }
+                    }
+
+                    let all_alive = !st.attached_pids.is_empty()
+                        && st.attached_pids.iter().all(|&pid| is_pid_alive(pid));
+
+                    if woken || !all_alive || periodic_due {
                         last_full_scan = std::time::Instant::now();
+                        let pids = list_explorer_pids();
+                        let has_new_pid = pids.iter().any(|pid| !st.attached_pids.contains(pid));
                         let need_attach = has_new_pid
+                            || !all_alive
                             || pids.iter().any(|&pid| {
                                 !st.attached_pids.contains(&pid)
                                     || find_remote_module_base(pid, "ExplorerTags.dll").is_none()
@@ -718,4 +777,26 @@ where
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trigger_immediate_reattach_wakes_condvar_immediately() {
+        let handle = std::thread::spawn(|| {
+            let start = std::time::Instant::now();
+            let woken = wait_for_watcher_wakeup(Duration::from_secs(5));
+            (woken, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        trigger_immediate_reattach();
+        let (woken, elapsed) = handle.join().expect("join");
+        assert!(woken, "watcher should have woken via Condvar signal");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "watcher wake took too long: {elapsed:?}"
+        );
+    }
 }

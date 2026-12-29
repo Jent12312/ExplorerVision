@@ -185,6 +185,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             }
         }
+        crate::hook_injector::trigger_immediate_reattach();
         return LRESULT(0);
     }
 

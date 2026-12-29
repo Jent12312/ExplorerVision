@@ -18,15 +18,17 @@ use explorer_glass_dwm::{
     run_or_load_cached_probe,
 };
 use explorer_tags_core::{
-    apply_studio_window_chrome, check_for_updates, detect_theme_with_accent,
-    download_update_installer, end_window_drag_resize_session, find_own_window_by_title,
-    format_size_human, is_drag_resize_session_active, is_everything_ipc_available,
-    load_glass_config, minimize_window, publish_glass_state, read_item_tags,
-    reconcile_registry_with_disk, reset_item, save_glass_config, start_broker_server,
+    apply_folder_type_columns, apply_studio_window_chrome, check_for_updates,
+    detect_theme_with_accent, download_update_installer, end_window_drag_resize_session,
+    find_own_window_by_title, format_size_human, is_drag_resize_session_active,
+    is_everything_ipc_available, load_glass_config, minimize_window, publish_fx_snapshot,
+    publish_glass_state, read_item_tags, reconcile_registry_with_disk, reset_item,
+    restart_explorer_and_apply_folder_views, save_glass_config, start_broker_server,
     start_window_drag_session, start_window_resize_session, toggle_maximize_window,
-    update_window_drag_session, update_window_resize_session, AccentPreset, BrokerRequest,
-    BrokerResponse, FolderRegistry, FolderSizeOptions, GlassLivePayload, IoLoadProfile,
-    ReleaseInfo, ResizeEdge, TagsStore, UpdateCheckOutcome, APP_VERSION, GITHUB_RELEASES_URL,
+    update_window_drag_session, update_window_resize_session, write_size_column_after_name_pref,
+    AccentPreset, BrokerRequest, BrokerResponse, FolderRegistry, FolderSizeOptions,
+    GlassLivePayload, IoLoadProfile, ReleaseInfo, ResizeEdge, TagsStore, UpdateCheckOutcome,
+    APP_VERSION, GITHUB_RELEASES_URL,
 };
 use folder_size_service::FolderSizeService;
 use quick_look::keyboard_hook::{
@@ -138,6 +140,17 @@ fn current_glass_payload() -> GlassLivePayload {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+fn publish_glass_and_notify_targets(payload: &GlassLivePayload) {
+    let _ = publish_glass_state(payload);
+    let glass_active =
+        !payload.kill_switch && payload.config.mode == ExplorerBackdropMode::Glass;
+    hook_injector::notify_glass_targets_changed(
+        glass_active,
+        payload.config.shell_surfaces.start_menu,
+        payload.config.shell_surfaces.search,
+    );
 }
 
 fn handle_cli_args() -> Option<Result<(), Box<dyn std::error::Error>>> {
@@ -271,6 +284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Конфиг Вида Проводника, сервис размеров папок и Named Pipe брокер
     let initial_fx = explorer_fx::get_config();
+    let _ = publish_fx_snapshot(&initial_fx.to_snapshot());
     let size_service = FolderSizeService::new(FolderSizeOptions {
         skip_system: initial_fx.skip_system_folders,
         skip_network: initial_fx.skip_network_drives,
@@ -312,7 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let initial_glass = current_glass_payload();
-        let _ = publish_glass_state(&initial_glass);
+        publish_glass_and_notify_targets(&initial_glass);
         let probe_ui_weak = settings_win.as_weak();
         std::thread::spawn(move || {
             if let Ok(exe) = std::env::current_exe() {
@@ -320,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let updated_payload = if let Ok(mut guard) = glass_state_lock().lock() {
                     guard.capability = report.backend;
                     guard.config = load_glass_config();
-                    let _ = publish_glass_state(&guard);
+                    publish_glass_and_notify_targets(&guard);
                     Some(guard.clone())
                 } else {
                     None
@@ -1364,11 +1378,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings_win.on_fx_config_changed(move || {
             if let Some(ui) = set_weak_fx.upgrade() {
                 let mut cfg = explorer_fx::get_config();
+                let prev_size_after_name = cfg.size_column_after_name;
                 cfg.folder_size_enabled = ui.get_fx_folder_size_enabled();
                 cfg.io_load = IoLoadProfile::from_index(ui.get_fx_io_load());
                 cfg.skip_network_drives = !ui.get_fx_include_network();
                 cfg.skip_system_folders = !ui.get_fx_include_system();
                 cfg.mix_folders_when_sorting = ui.get_fx_mix_sort();
+                cfg.size_column_after_name = ui.get_fx_size_after_name();
 
                 size_svc_fx.update_options(FolderSizeOptions {
                     skip_system: cfg.skip_system_folders,
@@ -1377,8 +1393,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     io_load: cfg.io_load,
                 });
 
+                if cfg.size_column_after_name != prev_size_after_name {
+                    let enabled = cfg.size_column_after_name;
+                    let _ = write_size_column_after_name_pref(enabled);
+                    std::thread::spawn(move || {
+                        apply_folder_type_columns(enabled);
+                    });
+                    ui.set_fx_columns_status_text(
+                        "Шаблоны новых папок обновлены. Нажмите «Применить к открытым папкам» для уже открывавшихся."
+                            .into(),
+                    );
+                }
+
                 explorer_fx::update_config(cfg);
             }
+        });
+    }
+
+    {
+        let set_weak_apply_cols = settings_win.as_weak();
+        settings_win.on_apply_columns_to_open_folders_clicked(move || {
+            let Some(ui) = set_weak_apply_cols.upgrade() else {
+                return;
+            };
+            if ui.get_fx_columns_apply_busy() {
+                return;
+            }
+            let size_after_name = ui.get_fx_size_after_name();
+            ui.set_fx_columns_apply_busy(true);
+            ui.set_fx_columns_confirm_pending(false);
+            ui.set_fx_columns_status_text(
+                "Сброс кэша видов папок и перезапуск Проводника Windows...".into(),
+            );
+            let weak = set_weak_apply_cols.clone();
+            std::thread::spawn(move || {
+                let res = restart_explorer_and_apply_folder_views(size_after_name);
+                hook_injector::trigger_immediate_reattach();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_fx_columns_apply_busy(false);
+                        match res {
+                            Ok(()) => ui.set_fx_columns_status_text(
+                                "Готово: порядок столбцов применён, Проводник перезапущен.".into(),
+                            ),
+                            Err(err) => ui.set_fx_columns_status_text(
+                                format!("Ошибка перезапуска: {err}").into(),
+                            ),
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -1442,26 +1506,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         explorer_fx::update_config(fx.clone());
                     }
                     let _ = save_glass_config(&guard.config);
-                    let _ = publish_glass_state(&guard);
-                    if guard.config.shell_surfaces.start_menu || guard.config.shell_surfaces.search
-                    {
-                        let start = guard.config.shell_surfaces.start_menu;
-                        let search = guard.config.shell_surfaces.search;
-                        std::thread::spawn(move || {
-                            hook_injector::attach_to_uwp_shell_hosts(start, search);
-                        });
-                    }
+                    publish_glass_and_notify_targets(&guard);
                 } else {
                     let _ = save_glass_config(&guard.config);
-                    let _ = publish_glass_state(&guard);
-                    if guard.config.shell_surfaces.start_menu || guard.config.shell_surfaces.search
-                    {
-                        let start = guard.config.shell_surfaces.start_menu;
-                        let search = guard.config.shell_surfaces.search;
-                        std::thread::spawn(move || {
-                            hook_injector::attach_to_uwp_shell_hosts(start, search);
-                        });
-                    }
+                    publish_glass_and_notify_targets(&guard);
                     if fx_changed {
                         explorer_fx::update_config(fx.clone());
                     }
@@ -1487,22 +1535,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let save_timer = std::rc::Rc::clone(&glass_save_timer);
         settings_win.on_glass_config_changed(move || {
             if let Some(ui) = set_weak_cfg.upgrade() {
-                let payload = if let Ok(mut guard) = glass_state_lock().lock() {
+                if let Ok(mut guard) = glass_state_lock().lock() {
                     guard.config = read_glass_config_from_ui(&ui, &guard.config);
-                    let _ = publish_glass_state(&guard);
-                    guard.clone()
-                } else {
-                    current_glass_payload()
-                };
-                if payload.config.mode == ExplorerBackdropMode::Glass
-                    && (payload.config.shell_surfaces.start_menu
-                        || payload.config.shell_surfaces.search)
-                {
-                    let start = payload.config.shell_surfaces.start_menu;
-                    let search = payload.config.shell_surfaces.search;
-                    std::thread::spawn(move || {
-                        hook_injector::attach_to_uwp_shell_hosts(start, search);
-                    });
+                    publish_glass_and_notify_targets(&guard);
                 }
                 save_timer.start(
                     slint::TimerMode::SingleShot,
@@ -1642,7 +1677,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     explorer_fx::update_config(fx.clone());
                 }
                 let _ = save_glass_config(&guard.config);
-                let _ = publish_glass_state(&guard);
+                publish_glass_and_notify_targets(&guard);
                 (guard.clone(), fx_changed)
             } else {
                 (current_glass_payload(), false)
@@ -1666,7 +1701,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 guard.config.mode = keep_mode;
                 guard.kill_switch = false;
                 let _ = save_glass_config(&guard.config);
-                let _ = publish_glass_state(&guard);
+                publish_glass_and_notify_targets(&guard);
                 guard.clone()
             } else {
                 current_glass_payload()
@@ -2254,6 +2289,7 @@ fn sync_fx_to_settings_ui(ui: &SettingsWindow, cfg: &ExplorerFxConfig) {
     ui.set_fx_include_network(!cfg.skip_network_drives);
     ui.set_fx_include_system(!cfg.skip_system_folders);
     ui.set_fx_mix_sort(cfg.mix_folders_when_sorting);
+    ui.set_fx_size_after_name(cfg.size_column_after_name);
     ui.set_theme_mode(match cfg.theme_mode.as_str() {
         "dark" => 1,
         "light" => 2,
@@ -2342,7 +2378,7 @@ fn trigger_glass_kill_switch() -> GlassLivePayload {
         guard.preview_taskbar_state = None;
         guard.config.mode = ExplorerBackdropMode::Off;
         let _ = save_glass_config(&guard.config);
-        let _ = publish_glass_state(&guard);
+        publish_glass_and_notify_targets(&guard);
         guard.clone()
     } else {
         current_glass_payload()

@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-core"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "explorer-glass-core",
  "explorer-glass-dwm",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-shell"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "cc",
  "explorer-glass-core",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-tray"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "cfb",
  "csv",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-tags-ui"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "explorer-tags-core",
  "image",
