@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
@@ -19,6 +19,8 @@ use windows::Win32::System::Pipes::{
 use crate::folder_size::FolderSizeResult;
 
 pub const BROKER_PIPE_NAME: &str = r"\\.\pipe\ExplorerTagsBroker";
+pub const BROKER_WORKER_COUNT: usize = 4;
+const BROKER_QUEUE_CAPACITY: usize = 32;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,13 +214,54 @@ pub fn send_broker_request(req: &BrokerRequest, timeout_ms: u32) -> Option<Broke
     send_broker_request_on(BROKER_PIPE_NAME, req, timeout_ms)
 }
 
-/// Запускает фоновый сервер Named Pipe на `pipe_name`, обрабатывая каждый запрос через `handler`.
+/// Запускает фоновый сервер Named Pipe на `pipe_name`, обрабатывая каждый запрос через ограниченный пул рабочих потоков.
 pub fn start_broker_server_on<F>(pipe_name: impl Into<String>, handler: F)
 where
     F: Fn(BrokerRequest) -> BrokerResponse + Send + Sync + 'static,
 {
     let pipe_name = pipe_name.into();
     let handler = Arc::new(handler);
+    let (tx, rx) = mpsc::sync_channel::<OwnedHandle>(BROKER_QUEUE_CAPACITY);
+    let shared_rx = Arc::new(Mutex::new(rx));
+
+    for worker_idx in 0..BROKER_WORKER_COUNT {
+        let rx_clone = Arc::clone(&shared_rx);
+        let handler_clone = Arc::clone(&handler);
+        let _ = std::thread::Builder::new()
+            .name(format!("ExplorerTags-BrokerWorker-{worker_idx}"))
+            .spawn(move || loop {
+                let pipe_owned = {
+                    let Ok(guard) = rx_clone.lock() else {
+                        break;
+                    };
+                    match guard.recv() {
+                        Ok(h) => h,
+                        Err(_) => break,
+                    }
+                };
+                let _guard = pipe_owned;
+                let pipe = _guard.0;
+                if let Ok(req_bytes) = read_frame(pipe) {
+                    let resp = match serde_json::from_slice::<BrokerRequest>(&req_bytes) {
+                        Ok(req) => handler_clone(req),
+                        Err(e) => BrokerResponse::Error {
+                            message: format!("bad request: {e}"),
+                        },
+                    };
+                    if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+                        let _ = write_frame(pipe, &resp_bytes);
+                        // SAFETY: Дожидаемся вычитывания ответа клиентом до отключения канала.
+                        unsafe {
+                            let _ = FlushFileBuffers(pipe);
+                        }
+                    }
+                }
+                // SAFETY: корректно отсоединяем клиентскую сессию перед закрытием handle.
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe);
+                }
+            });
+    }
 
     std::thread::Builder::new()
         .name("ExplorerTags-BrokerPipe".to_string())
@@ -260,31 +303,9 @@ where
                     continue;
                 }
 
-                let pipe_owned = OwnedHandle(pipe);
-                let handler_clone = Arc::clone(&handler);
-                std::thread::spawn(move || {
-                    let _guard = pipe_owned;
-                    let pipe = _guard.0;
-                    if let Ok(req_bytes) = read_frame(pipe) {
-                        let resp = match serde_json::from_slice::<BrokerRequest>(&req_bytes) {
-                            Ok(req) => handler_clone(req),
-                            Err(e) => BrokerResponse::Error {
-                                message: format!("bad request: {e}"),
-                            },
-                        };
-                        if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                            let _ = write_frame(pipe, &resp_bytes);
-                            // SAFETY: Дожидаемся вычитывания ответа клиентом до отключения канала.
-                            unsafe {
-                                let _ = FlushFileBuffers(pipe);
-                            }
-                        }
-                    }
-                    // SAFETY: корректно отсоединяем клиентскую сессию перед закрытием handle.
-                    unsafe {
-                        let _ = DisconnectNamedPipe(pipe);
-                    }
-                });
+                if tx.send(OwnedHandle(pipe)).is_err() {
+                    break;
+                }
             }
         })
         .ok();
@@ -357,6 +378,30 @@ mod tests {
                 assert_eq!(r.bytes, 12345);
             }
             other => panic!("Unexpected broker response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_broker_pool_handles_concurrent_burst() {
+        assert_eq!(BROKER_WORKER_COUNT, 4);
+        let pipe = format!(r"\\.\pipe\ExplorerTagsBrokerBurst_{}", std::process::id());
+        start_broker_server_on(pipe.clone(), |req| match req {
+            BrokerRequest::Ping => BrokerResponse::Pong,
+            _ => BrokerResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let mut handles = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let p = pipe.clone();
+            handles.push(std::thread::spawn(move || {
+                send_broker_request_on(&p, &BrokerRequest::Ping, 2000)
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().expect("client thread"), Some(BrokerResponse::Pong));
         }
     }
 }

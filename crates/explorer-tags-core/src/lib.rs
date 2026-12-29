@@ -38,16 +38,18 @@ pub use icon_tint::{
     CustomIconStyle,
 };
 pub use glass_ipc::{
-    get_uwp_shm_handles, glass_config_path, load_glass_config, publish_glass_state,
-    publish_uwp_backdrops, publish_uwp_glass_state, read_glass_shm_snapshot, read_uwp_surface_reports,
-    save_glass_config, wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GlassUwpInitParams,
-    GlassUwpSharedConfig, GlassUwpSurfaceReport, GLASS_EVENT_NAME, GLASS_SHM_NAME, GLASS_UWP_CONFIG_HEADER_BYTES,
+    get_uwp_shm_handles, glass_config_path, load_glass_config, publish_fx_snapshot,
+    publish_glass_state, publish_uwp_backdrops, publish_uwp_glass_state, read_fx_snapshot,
+    read_glass_shm_snapshot, read_uwp_surface_reports, save_glass_config, wait_for_fx_update,
+    wait_for_glass_update, GlassLivePayload, GlassShmSnapshot, GlassUwpInitParams,
+    GlassUwpSharedConfig, GlassUwpSurfaceReport, FX_EVENT_NAME, FX_SHM_NAME, GLASS_EVENT_NAME,
+    GLASS_SHM_NAME, GLASS_UWP_CLIP_APPLIED, GLASS_UWP_CLIP_FAILED, GLASS_UWP_CONFIG_HEADER_BYTES,
     GLASS_UWP_SHM_MAGIC, GLASS_UWP_SHM_NAME, GLASS_UWP_SHM_TOTAL_BYTES, GLASS_UWP_SHM_VERSION,
     GLASS_UWP_TARGET_SEARCH, GLASS_UWP_TARGET_START,
 };
 pub use ipc_broker::{
     send_broker_request, start_broker_server, BrokerRequest, BrokerResponse, ExplorerFxSnapshot,
-    BROKER_PIPE_NAME,
+    BROKER_PIPE_NAME, BROKER_WORKER_COUNT,
 };
 pub use item_tags::{
     apply_item_settings, get_item_state, merge_tag_lists, read_file_tags_ads, read_file_tags_fast,

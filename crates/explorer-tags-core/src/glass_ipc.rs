@@ -36,6 +36,14 @@ pub const GLASS_UWP_SHM_VERSION: u32 = 2;
 pub const GLASS_UWP_SHM_TOTAL_BYTES: usize = 512 * 1024;
 pub const GLASS_UWP_TARGET_START: u32 = 1;
 pub const GLASS_UWP_TARGET_SEARCH: u32 = 2;
+pub const GLASS_UWP_CLIP_APPLIED: u32 = 1 << 0;
+pub const GLASS_UWP_CLIP_FAILED: u32 = 1 << 1;
+
+pub const FX_SHM_NAME: &str = "Local\\ExplorerTagsFxShmV1";
+pub const FX_EVENT_NAME: &str = "Local\\ExplorerTagsFxChanged";
+const FX_SHM_MAGIC: u32 = 0x3158_4645; // "EFX1"
+const FX_SHM_VERSION: u32 = 1;
+const FX_SHM_CAPACITY: usize = 64;
 
 /// 48-byte seqlock-protected surface geometry report written by `ExplorerGlassUwp.dll`
 /// and read by `explorer.exe` to position companion `#163/#164` backdrops.
@@ -50,7 +58,8 @@ pub struct GlassUwpSurfaceReport {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-    pub _pad: u64,
+    pub clip_flags: u32,
+    pub clipped_radius_tenths: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<GlassUwpSurfaceReport>() == 48);
@@ -81,7 +90,8 @@ pub struct GlassUwpSharedConfig {
     pub tint_b: u8,
     pub _pad0: u8,
     pub tint_opacity: f32,
-    pub _hdr_pad: [u8; 8],
+    pub diag_enabled: u8,
+    pub _hdr_pad: [u8; 7],
     pub start_report: GlassUwpSurfaceReport,
     pub search_report: GlassUwpSurfaceReport,
     pub _legacy: [u8; 64],
@@ -140,7 +150,8 @@ impl GlassUwpSharedConfig {
             tint_b: tint.b,
             _pad0: 0,
             tint_opacity: tint.opacity,
-            _hdr_pad: [0u8; 8],
+            diag_enabled: u8::from(payload.diag_seq != 0),
+            _hdr_pad: [0u8; 7],
             start_report: GlassUwpSurfaceReport::default(),
             search_report: GlassUwpSurfaceReport::default(),
             _legacy: [0; 64],
@@ -713,6 +724,215 @@ pub fn wait_for_glass_update(timeout_ms: u32) -> bool {
     wait_for_glass_update_on(GLASS_EVENT_NAME, timeout_ms)
 }
 
+struct FxShmPublisher {
+    mapping: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    event: HANDLE,
+}
+
+// SAFETY: `FxShmPublisher` owns Win32 kernel handles and a 64-byte mapped view guarded by a `Mutex`.
+unsafe impl Send for FxShmPublisher {}
+
+impl FxShmPublisher {
+    fn create_or_open(shm_name: &str, event_name: &str) -> std::io::Result<Self> {
+        let shm_w = to_wide_null(shm_name);
+        let evt_w = to_wide_null(event_name);
+
+        // SAFETY: Creating/opening a 64-byte pagefile-backed shared memory section for FX settings.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                FX_SHM_CAPACITY as u32,
+                PCWSTR(shm_w.as_ptr()),
+            )
+        }
+        .map_err(|e| std::io::Error::other(format!("FX CreateFileMappingW failed: {e}")))?;
+
+        // SAFETY: `mapping` is a valid handle returned by `CreateFileMappingW`.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, FX_SHM_CAPACITY) };
+        if view.Value.is_null() {
+            // SAFETY: Close mapping handle on error.
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // SAFETY: Creating/opening named auto-reset event for FX updates.
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR(evt_w.as_ptr())) }.map_err(
+            |e| {
+                // SAFETY: Clean up view and mapping on error.
+                unsafe {
+                    let _ = UnmapViewOfFile(view);
+                    let _ = CloseHandle(mapping);
+                }
+                std::io::Error::other(format!("FX CreateEventW failed: {e}"))
+            },
+        )?;
+
+        Ok(Self {
+            mapping,
+            view,
+            event,
+        })
+    }
+
+    fn publish(&self, snap: &crate::ipc_broker::ExplorerFxSnapshot) {
+        // SAFETY: `view.Value` points to 64 writable bytes, 64KB-aligned; offset 8 is 8-byte aligned.
+        let buf =
+            unsafe { std::slice::from_raw_parts_mut(self.view.Value as *mut u8, FX_SHM_CAPACITY) };
+        // SAFETY: Offset 8 inside 64KB-aligned mapping is 8-byte aligned for `AtomicU64`.
+        let seq_atomic = unsafe { &*(buf.as_ptr().add(8) as *const AtomicU64) };
+        let next_rev = (seq_atomic.load(Ordering::Acquire) / 2).saturating_add(1);
+        let odd_seq = next_rev.saturating_mul(2).saturating_sub(1);
+        let even_seq = next_rev.saturating_mul(2);
+
+        seq_atomic.store(odd_seq, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        buf[0..4].copy_from_slice(&FX_SHM_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&FX_SHM_VERSION.to_le_bytes());
+        buf[16] = u8::from(snap.hide_focus_rect);
+        buf[17] = u8::from(snap.zebra_stripes);
+        buf[18] = snap.zebra_opacity;
+        buf[19] = u8::from(snap.folder_sizes_in_system_column);
+        buf[20] = u8::from(snap.mix_folders_when_sorting);
+        buf[21] = u8::from(snap.skip_system_folders);
+        buf[22] = u8::from(snap.skip_network_drives);
+        buf[23..FX_SHM_CAPACITY].fill(0);
+
+        std::sync::atomic::fence(Ordering::SeqCst);
+        seq_atomic.store(even_seq, Ordering::Release);
+
+        // SAFETY: `self.event` is a valid Win32 event handle.
+        unsafe {
+            let _ = SetEvent(self.event);
+        }
+    }
+}
+
+impl Drop for FxShmPublisher {
+    fn drop(&mut self) {
+        // SAFETY: `view`, `mapping`, and `event` are valid Win32 handles owned by `FxShmPublisher`.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.mapping);
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+static FX_PUBLISHERS: OnceLock<Mutex<HashMap<(String, String), FxShmPublisher>>> = OnceLock::new();
+
+pub fn publish_fx_snapshot_on(
+    shm_name: &str,
+    event_name: &str,
+    snap: &crate::ipc_broker::ExplorerFxSnapshot,
+) -> std::io::Result<()> {
+    let map = FX_PUBLISHERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .map_err(|_| std::io::Error::other("fx publisher lock poisoned"))?;
+    let key = (shm_name.to_string(), event_name.to_string());
+    if !guard.contains_key(&key) {
+        let publisher = FxShmPublisher::create_or_open(shm_name, event_name)?;
+        guard.insert(key.clone(), publisher);
+    }
+    guard
+        .get(&key)
+        .expect("fx publisher inserted")
+        .publish(snap);
+    Ok(())
+}
+
+pub fn publish_fx_snapshot(snap: &crate::ipc_broker::ExplorerFxSnapshot) -> std::io::Result<()> {
+    publish_fx_snapshot_on(FX_SHM_NAME, FX_EVENT_NAME, snap)
+}
+
+pub fn read_fx_snapshot_from(shm_name: &str) -> Option<crate::ipc_broker::ExplorerFxSnapshot> {
+    let shm_w = to_wide_null(shm_name);
+    // SAFETY: Opening existing named FX shared-memory section for read-only access.
+    let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(shm_w.as_ptr())) }.ok()?;
+    // SAFETY: `mapping` is a valid read-only file mapping handle.
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, FX_SHM_CAPACITY) };
+    if view.Value.is_null() {
+        // SAFETY: Closing valid `mapping` handle on error.
+        unsafe {
+            let _ = CloseHandle(mapping);
+        }
+        return None;
+    }
+
+    let mut result = None;
+    // SAFETY: `view.Value` points to `FX_SHM_CAPACITY` readable bytes.
+    let buf = unsafe { std::slice::from_raw_parts(view.Value as *const u8, FX_SHM_CAPACITY) };
+    // SAFETY: Offset 8 inside 64KB-aligned mapping is 8-byte aligned for `AtomicU64`.
+    let seq_atomic = unsafe { &*(buf.as_ptr().add(8) as *const AtomicU64) };
+
+    for _ in 0..4 {
+        let seq1 = seq_atomic.load(Ordering::Acquire);
+        if seq1 == 0 || (seq1 & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if magic != FX_SHM_MAGIC || version != FX_SHM_VERSION {
+            break;
+        }
+        let snap = crate::ipc_broker::ExplorerFxSnapshot {
+            hide_focus_rect: buf[16] != 0,
+            zebra_stripes: buf[17] != 0,
+            zebra_opacity: buf[18],
+            folder_sizes_in_system_column: buf[19] != 0,
+            mix_folders_when_sorting: buf[20] != 0,
+            skip_system_folders: buf[21] != 0,
+            skip_network_drives: buf[22] != 0,
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = seq_atomic.load(Ordering::Acquire);
+        if seq1 == seq2 {
+            result = Some(snap);
+            break;
+        }
+    }
+
+    // SAFETY: Unmapping and closing handles opened above.
+    unsafe {
+        let _ = UnmapViewOfFile(view);
+        let _ = CloseHandle(mapping);
+    }
+
+    result
+}
+
+pub fn read_fx_snapshot() -> Option<crate::ipc_broker::ExplorerFxSnapshot> {
+    read_fx_snapshot_from(FX_SHM_NAME)
+}
+
+pub fn wait_for_fx_update_on(event_name: &str, timeout_ms: u32) -> bool {
+    let evt_w = to_wide_null(event_name);
+    // SAFETY: Creating or opening the named auto-reset FX event so callers can block at 0% CPU even before tray starts.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, PCWSTR(evt_w.as_ptr())) }) else {
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(250) as u64));
+        return false;
+    };
+    // SAFETY: `event` is a valid Win32 event handle.
+    let signaled = unsafe { WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0 };
+    // SAFETY: Closing locally opened handle.
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    signaled
+}
+
+pub fn wait_for_fx_update(timeout_ms: u32) -> bool {
+    wait_for_fx_update_on(FX_EVENT_NAME, timeout_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +1036,49 @@ mod tests {
         assert_eq!(cfg.enabled_start, 1);
         assert_eq!(cfg.enabled_search, 0);
         assert_eq!(blur, 32.0);
+    }
+
+    #[test]
+    fn test_uwp_shm_clip_handshake_layout_preserves_v2_abi() {
+        assert_eq!(std::mem::size_of::<GlassUwpSurfaceReport>(), 48);
+        assert_eq!(std::mem::size_of::<GlassUwpSharedConfig>(), 256);
+        assert_eq!(std::mem::offset_of!(GlassUwpSurfaceReport, clip_flags), 40);
+        assert_eq!(
+            std::mem::offset_of!(GlassUwpSurfaceReport, clipped_radius_tenths),
+            44
+        );
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, diag_enabled), 56);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, start_backdrop), 224);
+        assert_eq!(std::mem::offset_of!(GlassUwpSharedConfig, search_backdrop), 232);
+        assert_eq!(GLASS_UWP_CLIP_APPLIED, 1);
+        assert_eq!(GLASS_UWP_CLIP_FAILED, 2);
+
+        let mut payload = GlassLivePayload::default();
+        assert_eq!(GlassUwpSharedConfig::from_payload(&payload, true, 2).diag_enabled, 0);
+        payload.diag_seq = 7;
+        assert_eq!(GlassUwpSharedConfig::from_payload(&payload, true, 4).diag_enabled, 1);
+    }
+
+    #[test]
+    fn test_fx_shm_publish_read_and_event_wakeup() {
+        let pid = std::process::id();
+        let shm_name = format!("Local\\ExplorerTagsFxTestShm_{pid}");
+        let evt_name = format!("Local\\ExplorerTagsFxTestEvt_{pid}");
+
+        let snap = crate::ipc_broker::ExplorerFxSnapshot {
+            hide_focus_rect: true,
+            zebra_stripes: true,
+            zebra_opacity: 22,
+            folder_sizes_in_system_column: false,
+            mix_folders_when_sorting: true,
+            skip_system_folders: false,
+            skip_network_drives: false,
+        };
+        publish_fx_snapshot_on(&shm_name, &evt_name, &snap).expect("publish fx snapshot");
+        let loaded = read_fx_snapshot_from(&shm_name).expect("read fx snapshot");
+        assert_eq!(loaded, snap);
+        assert!(wait_for_fx_update_on(&evt_name, 500));
+        assert_eq!(FX_SHM_NAME, "Local\\ExplorerTagsFxShmV1");
+        assert_eq!(FX_EVENT_NAME, "Local\\ExplorerTagsFxChanged");
     }
 }

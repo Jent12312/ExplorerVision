@@ -4,8 +4,10 @@
 
 #define GLASS_UWP_SHM_MAGIC       0x31554745u /* "EGU1" */
 #define GLASS_UWP_SHM_VERSION     2u
-#define GLASS_UWP_TARGET_START  1u
-#define GLASS_UWP_TARGET_SEARCH 2u
+#define GLASS_UWP_TARGET_START    1u
+#define GLASS_UWP_TARGET_SEARCH   2u
+#define GLASS_UWP_CLIP_APPLIED    1u
+#define GLASS_UWP_CLIP_FAILED     2u
 
 #pragma pack(push, 1)
 typedef struct GlassUwpSurfaceReport {
@@ -17,7 +19,8 @@ typedef struct GlassUwpSurfaceReport {
     int32_t  top;
     int32_t  right;
     int32_t  bottom;
-    uint64_t _pad;
+    uint32_t clip_flags;
+    uint32_t clipped_radius_tenths;
 } GlassUwpSurfaceReport;
 
 typedef struct GlassUwpSharedConfig {
@@ -43,7 +46,8 @@ typedef struct GlassUwpSharedConfig {
     uint8_t  tint_b;
     uint8_t  _pad0;
     float    tint_opacity;
-    uint8_t  _hdr_pad[8];
+    uint8_t  diag_enabled;
+    uint8_t  _hdr_pad[7];
     GlassUwpSurfaceReport start_report;
     GlassUwpSurfaceReport search_report;
     uint8_t  _legacy[64]; /* reserved for v2 binary compatibility */
@@ -54,6 +58,9 @@ typedef struct GlassUwpSharedConfig {
 #pragma pack(pop)
 
 typedef char glass_uwp_rep_must_be_48_bytes[(sizeof(GlassUwpSurfaceReport) == 48) ? 1 : -1];
+static_assert(offsetof(GlassUwpSurfaceReport, clip_flags) == 40, "clip_flags offset");
+static_assert(offsetof(GlassUwpSurfaceReport, clipped_radius_tenths) == 44, "clipped_radius_tenths offset");
+static_assert(offsetof(GlassUwpSharedConfig, diag_enabled) == 56, "diag_enabled offset");
 static_assert(offsetof(GlassUwpSharedConfig, start_backdrop) == 224, "start backdrop offset");
 static_assert(offsetof(GlassUwpSharedConfig, search_backdrop) == 232, "search backdrop offset");
 typedef char glass_uwp_cfg_must_be_256_bytes[(sizeof(GlassUwpSharedConfig) == 256) ? 1 : -1];
