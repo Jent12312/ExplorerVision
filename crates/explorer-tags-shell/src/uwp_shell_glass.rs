@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use explorer_glass_core::{DpiContextGuard, GlassGraphicsContext, GlassSurface, SurfaceStyle};
+use explorer_glass_core::{DpiContextGuard, GlassSurface, SurfaceStyle};
 use explorer_tags_core::{
     publish_uwp_backdrops, read_uwp_surface_reports, GlassLivePayload, GlassUwpSurfaceReport,
     GLASS_UWP_CLIP_APPLIED,
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::explorer_glass::{
     cached_is_dark, current_glass_payload, existing_shared_glass_ctx, handle_glass_error,
-    is_glass_mode_active, reset_shared_glass_ctx, shared_glass_ctx, trim_shared_glass_ctx,
+    is_glass_mode_active, schedule_idle_trim, shared_glass_ctx, trim_shared_glass_ctx,
 };
 
 const UWP_IDLE_TEARDOWN_SECS: u64 = 8;
@@ -229,9 +229,8 @@ impl Flyout {
         if let Some(mut surf) = self.surface.take() {
             if let Some(ctx) = existing_shared_glass_ctx() {
                 surf.detach(&ctx);
-            } else {
-                surf.mark_target_destroyed();
             }
+            drop(surf);
         }
         self.style = None;
         self.hidden_since = None;
@@ -295,30 +294,46 @@ impl Flyout {
         };
         self.bounds = Some((core, rect));
 
-        let Some(ctx) = shared_glass_ctx() else {
+        let Some(mut ctx) = shared_glass_ctx() else {
             return;
         };
-        let ctx_ref: &GlassGraphicsContext = &ctx;
         if let Some(surf) = &mut self.surface {
             surf.set_custom_frame_rect(Some(rect));
+            let mut style_lost = false;
             if self.style != Some(*style) {
-                match surf.apply_style(ctx_ref, style, None) {
+                match surf.apply_style(&ctx, style, None) {
                     Ok(()) => self.style = Some(*style),
-                    Err(e) => handle_glass_error(&e),
+                    Err(e) => {
+                        style_lost = handle_glass_error(&e);
+                    }
                 }
             }
-            // Avoid SetWindowPos and a DComp commit on every timer tick. The
-            // provider updates moving windows even when our own frame is fixed.
-            match surf.ensure_z_order(ctx_ref) {
-                Ok(()) => return,
-                Err(e) => {
-                    handle_glass_error(&e);
-                    self.teardown_surface();
+            if style_lost {
+                self.teardown_surface();
+                let Some(fresh_ctx) = shared_glass_ctx() else {
+                    return;
+                };
+                ctx = fresh_ctx;
+            } else {
+                // Avoid SetWindowPos and a DComp commit on every timer tick. The
+                // provider updates moving windows even when our own frame is fixed.
+                match surf.ensure_z_order(&ctx) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        let lost = handle_glass_error(&e);
+                        self.teardown_surface();
+                        if lost {
+                            let Some(fresh_ctx) = shared_glass_ctx() else {
+                                return;
+                            };
+                            ctx = fresh_ctx;
+                        }
+                    }
                 }
             }
         }
         match GlassSurface::attach_external_rect(
-            ctx_ref,
+            &ctx,
             self.target,
             Some(rect),
             &payload.capability,
@@ -355,7 +370,8 @@ impl ShellGlass {
             UWP_ANY_VISIBLE.store(false, Ordering::Release);
             UWP_ACTIVE_SURFACE_COUNT.store(0, Ordering::Release);
             if !enabled {
-                reset_shared_glass_ctx();
+                // Defer dropping `SHARED_GFX_CTX` until queued Explorer/Taskbar detaches finish.
+                schedule_idle_trim();
             } else {
                 trim_shared_glass_ctx();
             }

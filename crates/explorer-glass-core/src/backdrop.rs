@@ -515,6 +515,13 @@ pub fn collect_backdrop_diag_lines() -> Vec<String> {
 
 type LayerClipKey = ((i32, i32), (u32, u32), (i32, i32, i32, i32), i32);
 
+struct LiveWpLayer {
+    visual: IDCompositionVisual2,
+    thumb: isize,
+    hwnd: HWND,
+    rect: RECT,
+}
+
 pub struct Win10SharedVisualBackdrop {
     update_flags: u32,
     use_unit_scale: bool,
@@ -529,15 +536,13 @@ pub struct Win10SharedVisualBackdrop {
     wallpaper_visual: Option<IDCompositionVisual2>,
     wallpaper_scale: Option<IDCompositionScaleTransform>,
 
-    live_wp_visual: Option<IDCompositionVisual2>,
-    live_wp_thumb: isize,
-    live_wp_hwnd: Option<HWND>,
-    live_wp_rect: Option<RECT>,
+    live_wp_layers: Vec<LiveWpLayer>,
 
     desktop_visual: Option<IDCompositionVisual2>,
     desktop_thumb: isize,
     desktop_hwnd: Option<HWND>,
     desktop_rect: Option<RECT>,
+    desktop_src_size_verified: bool,
 
     shared_visual: Option<IDCompositionVisual2>,
     thumb: isize,
@@ -568,14 +573,12 @@ impl Win10SharedVisualBackdrop {
             wallpaper_wrapper: None,
             wallpaper_visual: None,
             wallpaper_scale: None,
-            live_wp_visual: None,
-            live_wp_thumb: 0,
-            live_wp_hwnd: None,
-            live_wp_rect: None,
+            live_wp_layers: Vec::new(),
             desktop_visual: None,
             desktop_thumb: 0,
             desktop_hwnd: None,
             desktop_rect: None,
+            desktop_src_size_verified: false,
             shared_visual: None,
             thumb: 0,
             cached_vscreen: None,
@@ -636,16 +639,22 @@ impl Win10SharedVisualBackdrop {
             return false;
         };
 
-        let detected = crate::wallpaper::find_live_wallpaper_workerw();
-        let next_hwnd = detected.map(|h| h.hwnd);
+        let detected = crate::wallpaper::find_live_wallpaper_workerws();
+        let same_hosts = !force_rebind
+            && detected.len() == self.live_wp_layers.len()
+            && detected
+                .iter()
+                .zip(self.live_wp_layers.iter())
+                .all(|(h, l)| h.hwnd == l.hwnd);
 
-        if !force_rebind && next_hwnd == self.live_wp_hwnd && self.live_wp_thumb != 0 {
-            if let Some(live) = detected {
-                let src_size = query_thumb_source_size(self.live_wp_thumb);
+        if same_hosts {
+            let mut changed = false;
+            for (live, layer) in detected.iter().zip(self.live_wp_layers.iter_mut()) {
+                let src_size = query_thumb_source_size(layer.thumb);
                 let (dest_rc, anchor_rc) =
                     compute_desktop_thumb_dest_and_rect(live.rect, None, src_size, virtual_rect);
-                if self.live_wp_rect != Some(anchor_rc) {
-                    self.live_wp_rect = Some(anchor_rc);
+                if layer.rect != anchor_rc {
+                    layer.rect = anchor_rc;
                     let props = DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
                         rcDestination: dest_rc,
@@ -654,80 +663,88 @@ impl Win10SharedVisualBackdrop {
                     };
                     // SAFETY: Updating `#147` live wallpaper thumbnail destination dimensions.
                     unsafe {
-                        let _ = DwmUpdateThumbnailProperties(self.live_wp_thumb, &props);
+                        let _ = DwmUpdateThumbnailProperties(layer.thumb, &props);
                     }
                     self.last_clip_key = None;
-                    return true;
+                    changed = true;
                 }
             }
-            return false;
+            return changed;
         }
 
-        if let Some(old_vis) = self.live_wp_visual.take() {
+        let had_prev = !self.live_wp_layers.is_empty();
+        for old in self.live_wp_layers.drain(..) {
             // SAFETY: Removing stale live wallpaper `#147` visual from `composite_layer`.
             unsafe {
-                let _ = composite_layer.RemoveVisual(&old_vis);
+                let _ = composite_layer.RemoveVisual(&old.visual);
+            }
+            if old.thumb != 0 {
+                api.unregister_thumbnail(old.thumb);
             }
         }
-        if self.live_wp_thumb != 0 {
-            api.unregister_thumbnail(self.live_wp_thumb);
-            self.live_wp_thumb = 0;
-        }
-        let had_prev = self.live_wp_hwnd.is_some();
-        self.live_wp_hwnd = None;
-        self.live_wp_rect = None;
 
-        let Some(live) = detected else {
+        if detected.is_empty() {
             return had_prev;
-        };
-        let (init_dest, init_anchor) =
-            compute_desktop_thumb_dest_and_rect(live.rect, None, None, virtual_rect);
-        let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_VISIBLE
-                | DWM_TNP_RECTDESTINATION
-                | DWM_TNP_OPACITY
-                | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: init_dest,
-            opacity: 255,
-            fVisible: true.into(),
-            fSourceClientAreaOnly: BOOL(0),
-            ..Default::default()
-        };
-        let created = [2u32, 0u32, 1u32].into_iter().find_map(|flags| {
-            api.create_single_thumbnail_visual(hwnd, live.hwnd, flags, &props, ctx.desktop_device())
+        }
+
+        let mut prev_vis: IDCompositionVisual2 = wp_wrapper.clone();
+        for live in detected {
+            let (init_dest, _) =
+                compute_desktop_thumb_dest_and_rect(live.rect, None, None, virtual_rect);
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_VISIBLE
+                    | DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: init_dest,
+                opacity: 255,
+                fVisible: true.into(),
+                fSourceClientAreaOnly: BOOL(0),
+                ..Default::default()
+            };
+            let created = [2u32, 0u32, 1u32].into_iter().find_map(|flags| {
+                api.create_single_thumbnail_visual(
+                    hwnd,
+                    live.hwnd,
+                    flags,
+                    &props,
+                    ctx.desktop_device(),
+                )
                 .ok()
-        });
-        if let Some((live_vis, l_thumb)) = created {
-            let src_size = query_thumb_source_size(l_thumb);
-            let (exact_dest, exact_anchor) =
-                compute_desktop_thumb_dest_and_rect(live.rect, None, src_size, virtual_rect);
-            if exact_dest != init_dest {
-                let upd = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
-                    rcDestination: exact_dest,
-                    fSourceClientAreaOnly: BOOL(0),
-                    ..Default::default()
-                };
-                // SAFETY: Aligning live wallpaper `#147` thumbnail 1:1 with `DwmQueryThumbnailSourceSize`.
-                unsafe {
-                    let _ = DwmUpdateThumbnailProperties(l_thumb, &upd);
+            });
+            if let Some((live_vis, l_thumb)) = created {
+                let src_size = query_thumb_source_size(l_thumb);
+                let (exact_dest, exact_anchor) =
+                    compute_desktop_thumb_dest_and_rect(live.rect, None, src_size, virtual_rect);
+                if exact_dest != init_dest {
+                    let upd = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+                        rcDestination: exact_dest,
+                        fSourceClientAreaOnly: BOOL(0),
+                        ..Default::default()
+                    };
+                    // SAFETY: Aligning live wallpaper `#147` thumbnail 1:1 with `DwmQueryThumbnailSourceSize`.
+                    unsafe {
+                        let _ = DwmUpdateThumbnailProperties(l_thumb, &upd);
+                    }
+                }
+                // SAFETY: Inserting each live wallpaper visual directly above the previous wallpaper layer.
+                let add_ok = unsafe { composite_layer.AddVisual(&live_vis, true, &prev_vis) };
+                if add_ok.is_ok() {
+                    prev_vis = live_vis.clone();
+                    self.live_wp_layers.push(LiveWpLayer {
+                        visual: live_vis,
+                        thumb: l_thumb,
+                        hwnd: live.hwnd,
+                        rect: exact_anchor,
+                    });
+                    self.last_clip_key = None;
+                } else {
+                    api.unregister_thumbnail(l_thumb);
                 }
             }
-            // SAFETY: Inserting live wallpaper visual directly above `wallpaper_wrapper` and below `desktop_visual`.
-            let add_ok = unsafe { composite_layer.AddVisual(&live_vis, true, wp_wrapper) };
-            if add_ok.is_ok() {
-                self.live_wp_visual = Some(live_vis);
-                self.live_wp_thumb = l_thumb;
-                self.live_wp_hwnd = Some(live.hwnd);
-                self.live_wp_rect = Some(exact_anchor);
-                self.last_clip_key = None;
-                return true;
-            } else {
-                api.unregister_thumbnail(l_thumb);
-            }
         }
-        let _ = init_anchor;
-        had_prev
+        had_prev || !self.live_wp_layers.is_empty()
     }
 
     fn rebind_desktop_icons_visual(
@@ -744,8 +761,9 @@ impl Win10SharedVisualBackdrop {
             return false;
         };
         let Some(ref_below) = self
-            .live_wp_visual
-            .as_ref()
+            .live_wp_layers
+            .last()
+            .map(|l| &l.visual)
             .or(self.wallpaper_wrapper.as_ref())
         else {
             return false;
@@ -757,6 +775,7 @@ impl Win10SharedVisualBackdrop {
                 let win_rc = query_window_rect_or_vscreen(desk_src, virtual_rect);
                 let lv_rc = query_desktop_listview_rect(desk_src);
                 let src_size = query_thumb_source_size(self.desktop_thumb);
+                self.desktop_src_size_verified = src_size.is_some();
                 let (dest_rc, anchor_rc) =
                     compute_desktop_thumb_dest_and_rect(win_rc, lv_rc, src_size, virtual_rect);
                 if self.desktop_rect != Some(anchor_rc) {
@@ -791,6 +810,7 @@ impl Win10SharedVisualBackdrop {
         }
         self.desktop_hwnd = None;
         self.desktop_rect = None;
+        self.desktop_src_size_verified = false;
 
         let Some(desk_src) = next_src else {
             return true;
@@ -836,6 +856,7 @@ impl Win10SharedVisualBackdrop {
                 self.desktop_thumb = d_thumb;
                 self.desktop_hwnd = Some(desk_src);
                 self.desktop_rect = Some(exact_anchor);
+                self.desktop_src_size_verified = src_size.is_some();
                 self.last_clip_key = None;
             } else {
                 api.unregister_thumbnail(d_thumb);
@@ -882,13 +903,12 @@ impl Win10SharedVisualBackdrop {
                 self.last_blur_radius,
             )?;
         }
-        if let Some(live_vis) = &self.live_wp_visual {
-            let live_rc = self.live_wp_rect.unwrap_or(virtual_rect);
+        for layer in &self.live_wp_layers {
             apply_layer_offset_and_roi(
-                live_vis,
+                &layer.visual,
                 self.last_client_origin,
                 self.last_client_size,
-                live_rc,
+                layer.rect,
                 self.last_blur_radius,
             )?;
         }
@@ -1014,14 +1034,12 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.wallpaper_wrapper = Some(wallpaper_wrapper);
         self.wallpaper_visual = Some(wallpaper_visual);
         self.wallpaper_scale = Some(wallpaper_scale);
-        self.live_wp_visual = None;
-        self.live_wp_thumb = 0;
-        self.live_wp_hwnd = None;
-        self.live_wp_rect = None;
+        self.live_wp_layers.clear();
         self.desktop_visual = None;
         self.desktop_thumb = 0;
         self.desktop_hwnd = None;
         self.desktop_rect = None;
+        self.desktop_src_size_verified = false;
         self.shared_visual = Some(shared_visual);
         self.thumb = thumb;
 
@@ -1083,7 +1101,9 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             dirty = true;
         }
 
-        if (monitors_changed || self.desktop_thumb == 0)
+        if (monitors_changed
+            || self.desktop_thumb == 0
+            || (refresh_z_order && !self.desktop_src_size_verified))
             && self.rebind_desktop_icons_visual(ctx, hwnd, virtual_rect, monitors_changed)
         {
             dirty = true;
@@ -1233,8 +1253,8 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
                     if let Some(desk) = &self.desktop_visual {
                         let _ = comp.RemoveVisual(desk);
                     }
-                    if let Some(live) = &self.live_wp_visual {
-                        let _ = comp.RemoveVisual(live);
+                    for live in &self.live_wp_layers {
+                        let _ = comp.RemoveVisual(&live.visual);
                     }
                     if let Some(wp_wrapper) = &self.wallpaper_wrapper {
                         if let Some(wp) = &self.wallpaper_visual {
@@ -1253,8 +1273,10 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             if self.desktop_thumb != 0 {
                 api.unregister_thumbnail(self.desktop_thumb);
             }
-            if self.live_wp_thumb != 0 {
-                api.unregister_thumbnail(self.live_wp_thumb);
+            for live in &self.live_wp_layers {
+                if live.thumb != 0 {
+                    api.unregister_thumbnail(live.thumb);
+                }
             }
         }
         if let Some(hwnd) = self.attached_hwnd.take() {
@@ -1271,15 +1293,13 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         }
         self.thumb = 0;
         self.desktop_thumb = 0;
-        self.live_wp_thumb = 0;
-        self.live_wp_hwnd = None;
-        self.live_wp_rect = None;
+        self.live_wp_layers.clear();
         self.desktop_hwnd = None;
         self.desktop_rect = None;
+        self.desktop_src_size_verified = false;
         self.target_hwnd = None;
         self.shared_visual = None;
         self.desktop_visual = None;
-        self.live_wp_visual = None;
         self.wallpaper_wrapper = None;
         self.wallpaper_visual = None;
         self.wallpaper_scale = None;

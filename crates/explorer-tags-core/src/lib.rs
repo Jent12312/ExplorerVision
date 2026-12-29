@@ -24,11 +24,11 @@ pub use desktop_ini::{
 };
 pub use file_id::{get_folder_file_id, resolve_folder_by_file_id};
 pub use folder_columns::{
-    apply_folder_type_columns, copy_reg_tree_read_only, read_size_column_after_name_pref,
-    remove_folder_type_overrides, reset_explorer_folder_views_cache,
-    restart_explorer_and_apply_folder_views, transform_column_list,
-    write_size_column_after_name_pref, FOLDER_TYPE_GUIDS, SIZE_COLUMN_AFTER_NAME_REG_KEY,
-    SIZE_COLUMN_AFTER_NAME_REG_VALUE,
+    apply_details_pane_column_order, apply_folder_type_columns, apply_latest_column_preferences,
+    copy_reg_tree_read_only, read_size_column_after_name_pref, remove_folder_type_overrides,
+    reset_explorer_folder_views_cache, restart_explorer_and_apply_folder_views,
+    transform_column_list, write_size_column_after_name_pref, FOLDER_TYPE_GUIDS,
+    SIZE_COLUMN_AFTER_NAME_REG_KEY, SIZE_COLUMN_AFTER_NAME_REG_VALUE,
 };
 pub use folder_size::{
     calculate_folder_size, calculate_folder_size_walk, calculate_folder_size_walk_with_subfolders,

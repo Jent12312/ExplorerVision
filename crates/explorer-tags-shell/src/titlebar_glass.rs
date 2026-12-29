@@ -478,6 +478,9 @@ impl CaptionOverlayChild {
 
         if self.last_state != Some(next_state) {
             let paint_overlay = |surf: &mut CaptionScratchSurface| {
+                if w <= 0 || h <= 0 || w > surf.width || h > surf.height {
+                    return;
+                }
                 let stride_px = surf.width as usize;
                 let slice =
                     std::slice::from_raw_parts_mut(surf.bits, stride_px * (h as usize) * 4);

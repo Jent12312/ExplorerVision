@@ -656,9 +656,11 @@ unsafe extern "system" fn enum_live_wallpaper_child_proc(hwnd: HWND, lparam: LPA
     BOOL(1)
 }
 
-/// Detects an active third-party live wallpaper `WorkerW` host (e.g., Wallpaper Engine, Lively Wallpaper)
-/// that sits behind desktop icons and owns a visible child window from a non-Explorer process.
-pub fn find_live_wallpaper_workerw() -> Option<LiveWallpaperHost> {
+/// Detects all active third-party live wallpaper `WorkerW` hosts (e.g., Wallpaper Engine,
+/// Lively Wallpaper) that sit behind desktop icons and own a visible child window from a
+/// non-Explorer process. Supports both spanning single-`WorkerW` and per-monitor multi-`WorkerW`
+/// engines, sorted largest area first.
+pub fn find_live_wallpaper_workerws() -> Vec<LiveWallpaperHost> {
     let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
     // SAFETY: Enumerating top-level `WorkerW` windows and checking child ownership under PMv2.
     unsafe {
@@ -671,7 +673,7 @@ pub fn find_live_wallpaper_workerw() -> Option<LiveWallpaperHost> {
             explorer_pid = std::process::id();
         }
 
-        let mut best: Option<(i64, LiveWallpaperHost)> = None;
+        let mut hosts: Vec<(i64, LiveWallpaperHost)> = Vec::new();
         let mut cur = HWND::default();
         for _ in 0..128 {
             let Ok(next) = FindWindowExW(None, cur, w!("WorkerW"), None) else {
@@ -710,14 +712,17 @@ pub fn find_live_wallpaper_workerw() -> Option<LiveWallpaperHost> {
                 LPARAM(&mut scan as *mut LiveChildScan as isize),
             );
             if scan.found_foreign_visible {
-                let area = w * h;
-                if best.is_none_or(|(best_area, _)| area > best_area) {
-                    best = Some((area, LiveWallpaperHost { hwnd: next, rect: rc }));
-                }
+                hosts.push((w * h, LiveWallpaperHost { hwnd: next, rect: rc }));
             }
         }
-        best.map(|(_, host)| host)
+        hosts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        hosts.into_iter().map(|(_, host)| host).collect()
     }
+}
+
+/// Detects the primary/largest active third-party live wallpaper `WorkerW` host.
+pub fn find_live_wallpaper_workerw() -> Option<LiveWallpaperHost> {
+    find_live_wallpaper_workerws().into_iter().next()
 }
 
 unsafe extern "system" fn enum_monitor_diag_proc(
@@ -828,12 +833,17 @@ pub fn collect_wallpaper_diag_lines(virtual_rect: RECT) -> Vec<String> {
     for p in transcoded.iter().take(8) {
         lines.push(format!("  transcoded_path={}", p.display()));
     }
-    match find_live_wallpaper_workerw() {
-        Some(live) => lines.push(format!(
-            "live_wallpaper_workerw=0x{:X} rect=({},{})..({},{})",
-            live.hwnd.0 as usize, live.rect.left, live.rect.top, live.rect.right, live.rect.bottom
-        )),
-        None => lines.push("live_wallpaper_workerw=none".to_string()),
+    let live_hosts = find_live_wallpaper_workerws();
+    if live_hosts.is_empty() {
+        lines.push("live_wallpaper_workerw=none".to_string());
+    } else {
+        lines.push(format!("live_wallpaper_workerw_count={}", live_hosts.len()));
+        for (i, live) in live_hosts.iter().enumerate() {
+            lines.push(format!(
+                "  live_wallpaper_workerw[{i}]=0x{:X} rect=({},{})..({},{})",
+                live.hwnd.0 as usize, live.rect.left, live.rect.top, live.rect.right, live.rect.bottom
+            ));
+        }
     }
     lines
 }

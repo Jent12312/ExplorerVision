@@ -199,6 +199,16 @@ fn test_flyout_and_external_keep_corner_radius_when_zoomed() {
     ));
 }
 
+#[test]
+fn test_rim_corner_surface_size_handles_hidpi_max_radius() {
+    // 24 DIP at 150% DPI = 36 px, at 200% DPI = 48 px — neither must clip at 32 px.
+    assert_eq!(rim_corner_surface_size(36.0), 38);
+    assert_eq!(rim_corner_surface_size(48.0), 50);
+    assert_eq!(rim_corner_surface_size(8.0), 10);
+    assert_eq!(rim_corner_surface_size(1.0), 4);
+    assert_eq!(rim_corner_surface_size(80.0), 64);
+}
+
 fn create_backdrop_host_window(
     frame_rc: RECT,
     target_hwnd: HWND,
@@ -355,6 +365,10 @@ struct WindowCompositionAttribData {
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
+
+pub(crate) fn rim_corner_surface_size(effective_radius_px: f32) -> u32 {
+    (effective_radius_px.ceil() as u32 + 2).clamp(4, 64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetTransparencyMode {
@@ -765,7 +779,7 @@ impl RimVisualGroup {
         if self.paint_key != Some(pkey) {
             if rounded_mode {
                 let r = (effective_radius_px - 0.5).max(0.5);
-                let cap = (effective_radius_px.ceil() as u32 + 2).clamp(4, 32);
+                let cap = rim_corner_surface_size(effective_radius_px);
                 let base_color = if is_dark {
                     D2D1_COLOR_F {
                         r: 1.0,

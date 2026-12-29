@@ -109,7 +109,6 @@ static LONG g_last_wca_state = -1;
 static volatile LONG g_cfg_active = 0;
 static volatile LONG g_cfg_is_dark = 1;
 static volatile LONG g_cfg_corner_radius_tenths = 0;
-static volatile LONG g_cfg_diag_enabled = 0;
 static volatile LONG g_force_xaml_sync = 1;
 
 /* UI-thread-only state */
@@ -718,12 +717,14 @@ static BOOL apply_composition_rounded_clip(
                     ABI::Windows::Foundation::Numerics::Vector2 off = {0.0f, 0.0f};
                     ABI::Windows::Foundation::Numerics::Vector2 sz = {width_dip, height_dip};
                     ABI::Windows::Foundation::Numerics::Vector2 cr = {eff_r, eff_r};
-                    rrect->put_Offset(off);
-                    rrect->put_Size(sz);
-                    rrect->put_CornerRadius(cr);
+                    hr = rrect->put_Offset(off);
+                    if (SUCCEEDED(hr)) hr = rrect->put_Size(sz);
+                    if (SUCCEEDED(hr)) hr = rrect->put_CornerRadius(cr);
 
                     Wuc::ICompositionGeometry *geom = NULL;
-                    hr = rrect->QueryInterface(__uuidof(Wuc::ICompositionGeometry), (void **)&geom);
+                    if (SUCCEEDED(hr)) {
+                        hr = rrect->QueryInterface(__uuidof(Wuc::ICompositionGeometry), (void **)&geom);
+                    }
                     if (SUCCEEDED(hr) && geom) {
                         Wuc::ICompositionGeometricClip *geo_clip = NULL;
                         hr = comp6->CreateGeometricClipWithGeometry(geom, &geo_clip);
@@ -766,6 +767,9 @@ static BOOL apply_composition_rounded_clip(
     }
 
     visual->Release();
+    /* Clear any stale previously-applied clip so the fallback square backdrop stays aligned. */
+    clear_composition_clip();
+    if (out_applied_r_tenths) *out_applied_r_tenths = 0;
     return FALSE;
 }
 
@@ -1382,7 +1386,6 @@ static DWORD WINAPI uwp_worker_thread(LPVOID unused) {
             if (cr > 64.0f) cr = 64.0f;
             LONG cr_tenths = (LONG)(cr * 10.0f + 0.5f);
             InterlockedExchange(&g_cfg_corner_radius_tenths, cr_tenths);
-            InterlockedExchange(&g_cfg_diag_enabled, cfg.diag_enabled ? 1 : 0);
             if (prev_cr_tenths != cr_tenths || prev_is_dark != dark_val) {
                 cfg_visual_changed = TRUE;
                 prev_cr_tenths = cr_tenths;

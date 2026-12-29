@@ -28,8 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::explorer_glass::{
     cached_is_dark, current_glass_config, current_glass_payload, existing_shared_glass_ctx,
-    handle_glass_error, is_glass_mode_active, is_immersive_color_set_lparam, refresh_cached_theme,
-    shared_glass_ctx, should_refresh_wallpaper_on_settingchange, trim_shared_glass_ctx,
+    handle_glass_error, is_glass_mode_active, is_immersive_color_set_settingchange,
+    refresh_cached_theme, schedule_idle_trim, shared_glass_ctx,
+    should_refresh_wallpaper_on_settingchange, trim_shared_glass_ctx,
 };
 use crate::safety::guard_hook;
 
@@ -437,9 +438,8 @@ unsafe fn teardown_idle_overflow_surface(hwnd: HWND, key: isize) {
         IN_OV_ACCENT_OP.with(|f| f.set(true));
         if let Some(ctx) = existing_shared_glass_ctx() {
             surf.detach(&ctx);
-        } else {
-            surf.mark_target_destroyed();
         }
+        drop(surf);
         IN_OV_ACCENT_OP.with(|f| f.set(false));
         trim_shared_glass_ctx();
     }
@@ -467,9 +467,8 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
             IN_OV_ACCENT_OP.with(|f| f.set(true));
             if let Some(ctx) = existing_shared_glass_ctx() {
                 surf.detach(&ctx);
-            } else {
-                surf.mark_target_destroyed();
             }
+            drop(surf);
             IN_OV_ACCENT_OP.with(|f| f.set(false));
             let _ = RedrawWindow(
                 hwnd,
@@ -477,7 +476,7 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
                 None,
                 RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
-            trim_shared_glass_ctx();
+            schedule_idle_trim();
         }
         return;
     }
@@ -511,6 +510,7 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
             OV_APPLIED_STATE.with(|st| st.try_borrow().ok().and_then(|m| m.get(&key).copied()));
         let next_key = (payload.revision, is_dark);
         let mut bd_hwnd = HWND::default();
+        let mut device_lost = false;
         OV_SURFACES.with(|m| {
             if let Ok(mut map) = m.try_borrow_mut() {
                 if let Some(surf) = map.get_mut(&key) {
@@ -519,21 +519,34 @@ unsafe fn sync_overflow_on_ui_thread(hwnd: HWND, force_style: bool) {
                         enable_target_per_pixel_alpha(hwnd);
                         IN_OV_ACCENT_OP.with(|f| f.set(false));
                         if let Err(e) = surf.apply_style(ctx, &style, None) {
-                            handle_glass_error(&e);
+                            device_lost |= handle_glass_error(&e);
                         }
-                        OV_APPLIED_STATE.with(|st| {
-                            if let Ok(mut sm) = st.try_borrow_mut() {
-                                sm.insert(key, next_key);
-                            }
-                        });
+                        if !device_lost {
+                            OV_APPLIED_STATE.with(|st| {
+                                if let Ok(mut sm) = st.try_borrow_mut() {
+                                    sm.insert(key, next_key);
+                                }
+                            });
+                        }
                     }
-                    if let Err(e) = surf.ensure_z_order(ctx) {
-                        handle_glass_error(&e);
+                    if !device_lost {
+                        if let Err(e) = surf.ensure_z_order(ctx) {
+                            device_lost |= handle_glass_error(&e);
+                        }
                     }
                     bd_hwnd = surf.backdrop_hwnd();
                 }
+                if device_lost {
+                    map.remove(&key);
+                }
             }
         });
+        if device_lost {
+            let _ = OV_APPLIED_STATE
+                .with(|st| st.try_borrow_mut().ok().and_then(|mut sm| sm.remove(&key)));
+            let _ = PostMessageW(hwnd, ov_sync_msg_id(), WPARAM(1), LPARAM(0));
+            return;
+        }
         attach_ov_child_subclasses(hwnd);
         if force_style || applied != Some(next_key) {
             let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -738,7 +751,7 @@ unsafe extern "system" fn overflow_glass_subclass_proc(
                 }
             } else if umsg == WM_SETTINGCHANGE {
                 let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
-                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                let theme_changed = is_immersive_color_set_settingchange(wparam.0, lparam.0);
                 if wp_changed {
                     if let Some(ctx) = existing_shared_glass_ctx() {
                         OV_SURFACES.with(|m| {

@@ -732,6 +732,7 @@ where
                 }
                 on_status_updated();
                 let mut last_full_scan = std::time::Instant::now();
+                let mut last_uwp_scan = std::time::Instant::now();
 
                 loop {
                     let woken = wait_for_watcher_wakeup(Duration::from_secs(8));
@@ -739,7 +740,7 @@ where
                     let glass_active = GLASS_TARGET_ACTIVE.load(Ordering::Acquire);
                     let start_en = GLASS_TARGET_START.load(Ordering::Acquire);
                     let search_en = GLASS_TARGET_SEARCH.load(Ordering::Acquire);
-                    let periodic_due = last_full_scan.elapsed() >= Duration::from_secs(30);
+                    let periodic_due = last_full_scan.elapsed() >= Duration::from_secs(60);
 
                     if glass_active && (start_en || search_en) {
                         let live_uwp_count = if let Ok(mut seen) = uwp_attached_pids().lock() {
@@ -749,7 +750,10 @@ where
                             0
                         };
                         let expected_uwp = usize::from(start_en) + usize::from(search_en);
-                        if woken || live_uwp_count < expected_uwp || periodic_due {
+                        let uwp_retry_due =
+                            live_uwp_count < expected_uwp && last_uwp_scan.elapsed() >= Duration::from_secs(60);
+                        if woken || uwp_retry_due {
+                            last_uwp_scan = std::time::Instant::now();
                             attach_to_uwp_shell_hosts(start_en, search_en);
                         }
                     }

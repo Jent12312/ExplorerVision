@@ -3,6 +3,7 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR, Result};
@@ -14,6 +15,27 @@ use windows::Win32::System::Registry::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static COLUMN_APPLY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn column_apply_lock() -> &'static Mutex<()> {
+    COLUMN_APPLY_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+const DIR_FULL_DETAILS_SIZE_AFTER_NAME: &str =
+    "prop:System.ItemNameDisplay;System.Size;ExplorerTags.ProjectTag;System.ItemDateModified;System.ItemType";
+const DIR_FULL_DETAILS_DEFAULT: &str =
+    "prop:System.ItemNameDisplay;ExplorerTags.ProjectTag;System.ItemDateModified;System.ItemType;System.Size";
+const FILE_PREVIEW_DETAILS_SIZE_FIRST: &str =
+    "prop:System.Size;*ExplorerTags.ProjectTag;System.DateModified;System.DateCreated;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith";
+const FILE_PREVIEW_DETAILS_DEFAULT: &str =
+    "prop:*ExplorerTags.ProjectTag;System.DateModified;System.Size;System.DateCreated;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith";
+const FILE_FULL_DETAILS_SIZE_AFTER_NAME: &str =
+    "prop:System.PropGroup.FileSystem;System.ItemNameDisplay;System.Size;*ExplorerTags.ProjectTag;System.ItemTypeText;System.ItemFolderPathDisplay;System.DateCreated;System.DateModified;System.FileAttributes;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith;*System.FileOwner;*System.ComputerName";
+const FILE_FULL_DETAILS_DEFAULT: &str =
+    "prop:System.PropGroup.FileSystem;System.ItemNameDisplay;*ExplorerTags.ProjectTag;System.ItemTypeText;System.ItemFolderPathDisplay;System.Size;System.DateCreated;System.DateModified;System.FileAttributes;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith;*System.FileOwner;*System.ComputerName";
+const FILE_INFO_TIP: &str =
+    "prop:System.ItemTypeText;*ExplorerTags.ProjectTag;System.Size;System.DateModified";
 
 pub const SIZE_COLUMN_AFTER_NAME_REG_KEY: &str = "Software\\ExplorerTags";
 pub const SIZE_COLUMN_AFTER_NAME_REG_VALUE: &str = "SizeColumnAfterName";
@@ -411,10 +433,87 @@ pub unsafe fn copy_reg_tree_read_only(src: HKEY, dst: HKEY) {
     }
 }
 
+/// Updates Explorer's `FullDetails` / `PreviewDetails` / `InfoTip` strings for directories,
+/// folders, and files so the details pane matches the configured `SizeColumnAfterName` order.
+pub fn apply_details_pane_column_order(size_after_name: bool) {
+    let _guard = column_apply_lock().lock().ok();
+    apply_details_pane_column_order_locked(size_after_name);
+}
+
+fn apply_details_pane_column_order_locked(size_after_name: bool) {
+    let dir_details = if size_after_name {
+        DIR_FULL_DETAILS_SIZE_AFTER_NAME
+    } else {
+        DIR_FULL_DETAILS_DEFAULT
+    };
+    let file_preview = if size_after_name {
+        FILE_PREVIEW_DETAILS_SIZE_FIRST
+    } else {
+        FILE_PREVIEW_DETAILS_DEFAULT
+    };
+    let file_full = if size_after_name {
+        FILE_FULL_DETAILS_SIZE_AFTER_NAME
+    } else {
+        FILE_FULL_DETAILS_DEFAULT
+    };
+
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\Directory",
+        "FullDetails",
+        dir_details,
+    );
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\Directory",
+        "PreviewDetails",
+        dir_details,
+    );
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\Folder",
+        "FullDetails",
+        dir_details,
+    );
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\*",
+        "PreviewDetails",
+        file_preview,
+    );
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\*",
+        "FullDetails",
+        file_full,
+    );
+    let _ = reg_set_string(
+        HKEY_CURRENT_USER,
+        "Software\\Classes\\*",
+        "InfoTip",
+        FILE_INFO_TIP,
+    );
+}
+
+/// Serializes concurrent Settings toggles by acquiring the column-apply mutex, re-reading the
+/// latest persisted `SizeColumnAfterName` preference, and syncing both `FolderTypes` and details
+/// pane (`FullDetails` / `PreviewDetails`) registry entries.
+pub fn apply_latest_column_preferences() {
+    let _guard = column_apply_lock().lock().ok();
+    let size_after_name = read_size_column_after_name_pref();
+    apply_folder_type_columns_locked(size_after_name);
+    apply_details_pane_column_order_locked(size_after_name);
+}
+
 /// Copies Windows' pristine `HKLM\...\Explorer\FolderTypes\{guid}` templates to `HKCU` for all
 /// 10 `FOLDER_TYPE_GUIDS`, enabling `System.Keywords` and optionally placing `System.Size`
 /// right after `System.ItemNameDisplay`.
 pub fn apply_folder_type_columns(size_after_name: bool) {
+    let _guard = column_apply_lock().lock().ok();
+    apply_folder_type_columns_locked(size_after_name);
+}
+
+fn apply_folder_type_columns_locked(size_after_name: bool) {
     for guid in FOLDER_TYPE_GUIDS {
         let ft_subkey = format!(
             "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes\\{guid}"
@@ -563,6 +662,7 @@ pub fn restart_explorer_and_apply_folder_views(
 
     let _ = write_size_column_after_name_pref(size_after_name);
     apply_folder_type_columns(size_after_name);
+    apply_details_pane_column_order(size_after_name);
     reset_explorer_folder_views_cache();
 
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());

@@ -16,7 +16,7 @@
   - Постоянные GDI-буферы (`gdi_alpha`, `panel_glass`, `scrollbar_glass`, `titlebar_glass`) ограничены верхним порогом с эфемерным фоллбэком для крупных кадров и очисткой на простое; исправлена утечка GDI-ресурсов в `ZebraBrushSurface`.
   - В простое (через 8 секунд без активных поверхностей) освобождаются неиспользуемые DComp-поверхности трея/UWP и вызывается `IDXGIDevice3::Trim`.
 - **Отказ от фонового поллинга:**
-  - Убраны постоянные таймеры 1.5–2 сек (`ZSYNC_TIMER_ID`, `TB_STATE_TIMER_ID`), поллинг конфигурации FX переведён на событийный shared memory (`Local\ExplorerVisionFxV1`), а `ipc_broker` переведён на ограниченный пул из 4 рабочих потоков.
+  - Убраны постоянные таймеры 1.5–2 сек (`ZSYNC_TIMER_ID`, `TB_STATE_TIMER_ID`), поллинг конфигурации FX переведён на событийный shared memory (`Local\ExplorerTagsFxShmV1`), а `ipc_broker` переведён на ограниченный пул из 4 рабочих потоков.
   - В `explorer-tags-tray.exe` цикл слежения за процессами переведён на `Condvar` + `WM_TASKBAR_CREATED` без периодического чтения JSON с диска; в `ExplorerGlassUwp.dll` запись диагностических файлов строго отключена при `diag_enabled == 0`, а интервал простоя увеличен до 4 сек.
   - Фильтрация `WM_SETTINGCHANGE`, ограничение частоты `shell_win_event_proc` и пропуск `EnumWindows` / `OpenProcess` в `taskbar_glass` при выключенных раздельных профилях панели задач.
 

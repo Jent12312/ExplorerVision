@@ -300,9 +300,12 @@ pub fn reset_shared_glass_ctx() {
     drop(dropped);
 }
 
-pub fn handle_glass_error(err: &GlassError) {
+pub fn handle_glass_error(err: &GlassError) -> bool {
     if matches!(err, GlassError::DeviceLost) {
         reset_shared_glass_ctx();
+        true
+    } else {
+        false
     }
 }
 
@@ -322,11 +325,14 @@ pub fn should_refresh_wallpaper_on_settingchange(wparam: usize, _lparam: isize) 
     wparam == SPI_SETDESKWALLPAPER
 }
 
-pub(crate) fn is_immersive_color_set_lparam(lparam: isize) -> bool {
-    if lparam == 0 {
+pub(crate) fn is_immersive_color_set_settingchange(wparam: usize, lparam: isize) -> bool {
+    // Windows only passes a NUL-terminated UTF-16 section string in `lParam` when `wParam == 0`.
+    // For SPI_* notifications (`wParam != 0`), `lParam` can be a non-string pointer (e.g. `RECT*`)
+    // or integer flag; dereferencing it would risk an access violation inside `explorer.exe`.
+    if wparam != 0 || lparam == 0 {
         return false;
     }
-    // SAFETY: `WM_SETTINGCHANGE` lParam, when non-null, is a NUL-terminated UTF-16 string pointer.
+    // SAFETY: For `WM_SETTINGCHANGE` with `wParam == 0`, non-null `lParam` is a NUL-terminated UTF-16 string pointer.
     unsafe {
         let ptr = lparam as *const u16;
         let mut len = 0usize;
@@ -1078,9 +1084,10 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
             IN_GLASS_DETACH.with(|f| f.set(true));
             if let Some(ctx) = existing_shared_glass_ctx() {
                 surf.detach(&ctx);
-            } else {
-                surf.mark_target_destroyed();
             }
+            // Drop without marking destroyed so `GlassSurface::drop` still restores per-pixel alpha
+            // on this live window even if the shared context was already reset.
+            drop(surf);
             let cap_removed = THREAD_CAPTION_OVERLAYS
                 .with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
             if let Some(mut ov) = cap_removed {
@@ -1134,18 +1141,30 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
         });
         if !already_applied {
             extend_frame_full(hwnd);
+            let mut device_lost = false;
             THREAD_SURFACES.with(|map_cell| {
                 if let Ok(mut map) = map_cell.try_borrow_mut() {
                     if let Some(surf) = map.get_mut(&key) {
                         if let Err(e) = surf.apply_style(ctx, &style, Some(150)) {
-                            handle_glass_error(&e);
+                            device_lost |= handle_glass_error(&e);
                         }
-                        if let Err(e) = surf.sync_window_geometry_opts(ctx, hwnd, true, false) {
-                            handle_glass_error(&e);
+                        if !device_lost {
+                            if let Err(e) = surf.sync_window_geometry_opts(ctx, hwnd, true, false) {
+                                device_lost |= handle_glass_error(&e);
+                            }
                         }
+                    }
+                    if device_lost {
+                        map.remove(&key);
                     }
                 }
             });
+            if device_lost {
+                let _ = THREAD_APPLIED_STATE
+                    .with(|st| st.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
+                let _ = PostMessageW(hwnd, sync_msg_id(), WPARAM(0), LPARAM(0));
+                return;
+            }
             THREAD_APPLIED_STATE.with(|st| {
                 if let Ok(mut m) = st.try_borrow_mut() {
                     m.insert(key, (payload.revision, is_dark));
@@ -1174,7 +1193,9 @@ unsafe fn sync_surface_on_ui_thread(hwnd: HWND) {
                 attach_child_subclasses(hwnd);
                 let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
             }
-            Err(e) => handle_glass_error(&e),
+            Err(e) => {
+                let _ = handle_glass_error(&e);
+            }
         }
     }
 }
@@ -1669,7 +1690,7 @@ unsafe extern "system" fn explorer_glass_subclass_proc(
                 sync_caption_overlay_for_hwnd(hwnd);
             } else if umsg == WM_SETTINGCHANGE {
                 let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
-                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                let theme_changed = is_immersive_color_set_settingchange(wparam.0, lparam.0);
                 if wp_changed {
                     with_surface_mut(key, |ctx, surf| {
                         let _ = surf.refresh_wallpaper(ctx);
@@ -2235,7 +2256,11 @@ unsafe extern "system" fn hotkey_wnd_proc(
     if msg == WM_TIMER && wparam.0 == IDLE_TRIM_TIMER_ID {
         let _ = KillTimer(hwnd, IDLE_TRIM_TIMER_ID);
         prune_dead_hwnds();
-        if !is_glass_mode_active() {
+        let all_surfaces_detached = active_explorer_surface_count() == 0
+            && crate::taskbar_glass::active_taskbar_surface_count() == 0
+            && crate::tray_overflow_glass::active_overflow_surface_count() == 0
+            && crate::uwp_shell_glass::active_uwp_surface_count() == 0;
+        if !is_glass_mode_active() && all_surfaces_detached {
             reset_shared_glass_ctx();
         } else {
             trim_shared_glass_ctx();
@@ -2272,7 +2297,8 @@ unsafe extern "system" fn hotkey_wnd_proc(
             crate::taskbar_glass::sync_all_taskbar_windows(true);
             crate::tray_overflow_glass::sync_tray_overflow_window(true);
             sync_uwp_and_update_timer(hwnd, false);
-            reset_shared_glass_ctx();
+            // Defer dropping `SHARED_GFX_CTX` until queued UI-thread detaches complete.
+            schedule_idle_trim();
         }
         return LRESULT(0);
     }
@@ -2484,5 +2510,17 @@ mod tests {
         ));
         assert!(!should_refresh_wallpaper_on_settingchange(0, 0));
         assert!(!should_refresh_wallpaper_on_settingchange(0x002F, 0));
+        assert!(is_immersive_color_set_settingchange(
+            0,
+            color_wide.as_ptr() as isize
+        ));
+        assert!(!is_immersive_color_set_settingchange(
+            0,
+            env_wide.as_ptr() as isize
+        ));
+        // SPI_* notifications (`wParam != 0`) may carry non-string lParam values (e.g. RECT* or flags);
+        // verify we return false immediately without dereferencing lParam.
+        assert!(!is_immersive_color_set_settingchange(0x002F, 0x1));
+        assert!(!is_immersive_color_set_settingchange(0x0014, 0xDEAD));
     }
 }

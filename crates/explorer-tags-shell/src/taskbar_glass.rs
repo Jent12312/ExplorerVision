@@ -25,18 +25,18 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, RegisterWindowMessageW, SendMessageTimeoutW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, CWPSTRUCT, GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, SMTO_ABORTIFHUNG,
-    SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WH_CALLWNDPROC, WINDOWPOS,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_MOVE, WM_NCDESTROY,
-    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
+    KillTimer, PostMessageW, RegisterWindowMessageW, SendMessageTimeoutW, SetTimer,
+    SetWindowsHookExW, UnhookWindowsHookEx, CWPSTRUCT, GWL_EXSTYLE, GW_HWNDNEXT, HHOOK,
+    SMTO_ABORTIFHUNG, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WH_CALLWNDPROC, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_MOVE,
+    WM_NCDESTROY, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
 };
 
 use crate::explorer_glass::{
     current_glass_config, current_glass_payload, existing_shared_glass_ctx, handle_glass_error,
-    is_glass_mode_active, is_immersive_color_set_lparam, refresh_cached_theme, shared_glass_ctx,
-    should_refresh_wallpaper_on_settingchange,
+    is_glass_mode_active, is_immersive_color_set_settingchange, refresh_cached_theme,
+    schedule_idle_trim, shared_glass_ctx, should_refresh_wallpaper_on_settingchange,
 };
 use crate::safety::guard_hook;
 
@@ -550,11 +550,13 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
             IN_TASKBAR_ACCENT_OP.with(|f| f.set(true));
             if let Some(ctx) = existing_shared_glass_ctx() {
                 surf.detach(&ctx);
-            } else {
-                surf.mark_target_destroyed();
             }
+            // Drop without marking target destroyed so `GlassSurface::drop` still restores
+            // the native taskbar accent even if the shared context was already reset.
+            drop(surf);
             IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
             let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            schedule_idle_trim();
         }
         return;
     }
@@ -604,21 +606,33 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
             IN_TASKBAR_ACCENT_OP.with(|f| f.set(false));
             let mut backdrop_h = HWND::default();
             let mut apply_err: Option<String> = None;
+            let mut device_lost = false;
             TB_SURFACES.with(|map_cell| {
                 if let Ok(mut map) = map_cell.try_borrow_mut() {
                     if let Some(surf) = map.get_mut(&key) {
                         backdrop_h = surf.backdrop_hwnd();
                         if let Err(e) = surf.apply_style(ctx, &style, anim_ms) {
-                            handle_glass_error(&e);
+                            device_lost |= handle_glass_error(&e);
                             apply_err = Some(format!("apply_style:{e}"));
                         }
-                        if let Err(e) = surf.ensure_z_order(ctx) {
-                            handle_glass_error(&e);
-                            apply_err.get_or_insert_with(|| format!("z_order:{e}"));
+                        if !device_lost {
+                            if let Err(e) = surf.ensure_z_order(ctx) {
+                                device_lost |= handle_glass_error(&e);
+                                apply_err.get_or_insert_with(|| format!("z_order:{e}"));
+                            }
                         }
+                    }
+                    if device_lost {
+                        map.remove(&key);
                     }
                 }
             });
+            if device_lost {
+                let _ = TB_APPLIED_STATE
+                    .with(|st| st.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
+                let _ = PostMessageW(hwnd, tb_sync_msg_id(), WPARAM(1), LPARAM(0));
+                return;
+            }
             if diag_active {
                 record_tb_diag(
                     hwnd,
@@ -637,15 +651,25 @@ unsafe fn sync_taskbar_on_ui_thread(hwnd: HWND, force_style: bool) {
                 }
             });
         } else {
+            let mut device_lost = false;
             TB_SURFACES.with(|map_cell| {
                 if let Ok(mut map) = map_cell.try_borrow_mut() {
                     if let Some(surf) = map.get_mut(&key) {
                         if let Err(e) = surf.ensure_z_order(ctx) {
-                            handle_glass_error(&e);
+                            device_lost |= handle_glass_error(&e);
                         }
+                    }
+                    if device_lost {
+                        map.remove(&key);
                     }
                 }
             });
+            if device_lost {
+                let _ = TB_APPLIED_STATE
+                    .with(|st| st.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)));
+                let _ = PostMessageW(hwnd, tb_sync_msg_id(), WPARAM(1), LPARAM(0));
+                return;
+            }
         }
         if payload.preview_taskbar_state.is_some() {
             let _ = SetTimer(hwnd, TB_STATE_TIMER_ID, 1500, None);
@@ -808,7 +832,7 @@ unsafe extern "system" fn taskbar_glass_subclass_proc(
                 sync_taskbar_on_ui_thread(hwnd, false);
             } else if umsg == WM_SETTINGCHANGE {
                 let wp_changed = should_refresh_wallpaper_on_settingchange(wparam.0, lparam.0);
-                let theme_changed = is_immersive_color_set_lparam(lparam.0);
+                let theme_changed = is_immersive_color_set_settingchange(wparam.0, lparam.0);
                 if wp_changed {
                     with_tb_surface_mut(key, |ctx, surf| {
                         let _ = surf.refresh_wallpaper(ctx);

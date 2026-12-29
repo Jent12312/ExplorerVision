@@ -18,7 +18,7 @@ use explorer_glass_dwm::{
     run_or_load_cached_probe,
 };
 use explorer_tags_core::{
-    apply_folder_type_columns, apply_studio_window_chrome, check_for_updates,
+    apply_latest_column_preferences, apply_studio_window_chrome, check_for_updates,
     detect_theme_with_accent, download_update_installer, end_window_drag_resize_session,
     find_own_window_by_title, format_size_human, is_drag_resize_session_active,
     is_everything_ipc_available, load_glass_config, minimize_window, publish_fx_snapshot,
@@ -1396,8 +1396,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if cfg.size_column_after_name != prev_size_after_name {
                     let enabled = cfg.size_column_after_name;
                     let _ = write_size_column_after_name_pref(enabled);
-                    std::thread::spawn(move || {
-                        apply_folder_type_columns(enabled);
+                    std::thread::spawn(|| {
+                        apply_latest_column_preferences();
                     });
                     ui.set_fx_columns_status_text(
                         "Шаблоны новых папок обновлены. Нажмите «Применить к открытым папкам» для уже открывавшихся."

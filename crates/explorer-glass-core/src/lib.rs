@@ -32,6 +32,6 @@ pub use surface::{
     restore_taskbar_native_accent, GlassSurface, TargetTransparencyMode,
 };
 pub use wallpaper::{
-    collect_wallpaper_diag_lines, find_live_wallpaper_workerw, resolve_cached_wallpaper_for_rect,
-    CachedWallpaper, LiveWallpaperHost,
+    collect_wallpaper_diag_lines, find_live_wallpaper_workerw, find_live_wallpaper_workerws,
+    resolve_cached_wallpaper_for_rect, CachedWallpaper, LiveWallpaperHost,
 };

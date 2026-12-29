@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use explorer_tags_core::{
-    apply_folder_type_columns, read_size_column_after_name_pref, remove_folder_type_overrides,
+    apply_details_pane_column_order, apply_folder_type_columns, read_size_column_after_name_pref,
+    remove_folder_type_overrides,
 };
 #[cfg(test)]
 use explorer_tags_core::{copy_reg_tree_read_only, transform_column_list};
@@ -21,12 +22,6 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 
 const MENU_CLSID_STR: &str = "{A1B2C3D4-1111-4444-8888-E5F6A7B8C9D0}";
 const PROP_CLSID_STR: &str = "{A1B2C3D4-2222-4444-8888-E5F6A7B8C9D1}";
-
-const FILE_PREVIEW_DETAILS_DEFAULT: &str = "prop:*ExplorerTags.ProjectTag;System.DateModified;System.Size;System.DateCreated;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith";
-const FILE_PREVIEW_DETAILS_SIZE_FIRST: &str = "prop:System.Size;*ExplorerTags.ProjectTag;System.DateModified;System.DateCreated;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith";
-const FILE_FULL_DETAILS_DEFAULT: &str = "prop:System.PropGroup.FileSystem;System.ItemNameDisplay;*ExplorerTags.ProjectTag;System.ItemTypeText;System.ItemFolderPathDisplay;System.Size;System.DateCreated;System.DateModified;System.FileAttributes;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith;*System.FileOwner;*System.ComputerName";
-const FILE_FULL_DETAILS_SIZE_AFTER_NAME: &str = "prop:System.PropGroup.FileSystem;System.ItemNameDisplay;System.Size;*ExplorerTags.ProjectTag;System.ItemTypeText;System.ItemFolderPathDisplay;System.DateCreated;System.DateModified;System.FileAttributes;*System.StorageProviderState;*System.OfflineAvailability;*System.OfflineStatus;*System.SharedWith;*System.FileOwner;*System.ComputerName";
-const FILE_INFO_TIP: &str = "prop:System.ItemTypeText;*ExplorerTags.ProjectTag;System.Size;System.DateModified";
 
 /// Устаревшие статические shell-глаголы прошлых версий (v1.x / ранняя v2.0),
 /// указывавшие на %APPDATA%\ExplorerTags\ExplorerTagsUI.exe и вызывавшие
@@ -151,30 +146,10 @@ pub fn register_server(hmodule: HMODULE) -> HRESULT {
         PROP_CLSID_STR,
     );
 
-    // 5. Подключаем свойство ExplorerTags.ProjectTag к панели подробностей папок и файлов
+    // 5. Подключаем свойство ExplorerTags.ProjectTag и порядок "Размер" к панели подробностей
+    // и всем 10 шаблонам папок Проводника.
     let size_after_name = read_size_column_after_name_pref();
-    let full_details = if size_after_name {
-        "prop:System.ItemNameDisplay;System.Size;ExplorerTags.ProjectTag;System.ItemDateModified;System.ItemType"
-    } else {
-        "prop:System.ItemNameDisplay;ExplorerTags.ProjectTag;System.ItemDateModified;System.ItemType;System.Size"
-    };
-    let file_preview = if size_after_name {
-        FILE_PREVIEW_DETAILS_SIZE_FIRST
-    } else {
-        FILE_PREVIEW_DETAILS_DEFAULT
-    };
-    let file_full = if size_after_name {
-        FILE_FULL_DETAILS_SIZE_AFTER_NAME
-    } else {
-        FILE_FULL_DETAILS_DEFAULT
-    };
-    let _ = reg_set_string(root, "Software\\Classes\\Directory", "FullDetails", full_details);
-    let _ = reg_set_string(root, "Software\\Classes\\Directory", "PreviewDetails", full_details);
-    let _ = reg_set_string(root, "Software\\Classes\\Folder", "FullDetails", full_details);
-
-    let _ = reg_set_string(root, "Software\\Classes\\*", "PreviewDetails", file_preview);
-    let _ = reg_set_string(root, "Software\\Classes\\*", "FullDetails", file_full);
-    let _ = reg_set_string(root, "Software\\Classes\\*", "InfoTip", FILE_INFO_TIP);
+    apply_details_pane_column_order(size_after_name);
 
     // 6. Включаем колонку "Теги" (System.Keywords) и порядок "Размер" сразу после "Имя"
     apply_folder_type_columns(size_after_name);
