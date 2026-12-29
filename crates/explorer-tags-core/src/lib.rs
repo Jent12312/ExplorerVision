@@ -1,5 +1,6 @@
 pub mod desktop_ini;
 pub mod file_id;
+pub mod folder_columns;
 pub mod folder_size;
 pub mod folder_size_cache;
 pub mod glass_ipc;
@@ -22,6 +23,13 @@ pub use desktop_ini::{
     IniDocument,
 };
 pub use file_id::{get_folder_file_id, resolve_folder_by_file_id};
+pub use folder_columns::{
+    apply_folder_type_columns, copy_reg_tree_read_only, read_size_column_after_name_pref,
+    remove_folder_type_overrides, reset_explorer_folder_views_cache,
+    restart_explorer_and_apply_folder_views, transform_column_list,
+    write_size_column_after_name_pref, FOLDER_TYPE_GUIDS, SIZE_COLUMN_AFTER_NAME_REG_KEY,
+    SIZE_COLUMN_AFTER_NAME_REG_VALUE,
+};
 pub use folder_size::{
     calculate_folder_size, calculate_folder_size_walk, calculate_folder_size_walk_with_subfolders,
     format_size_human, is_everything_ipc_available, is_network_path, is_system_folder,
