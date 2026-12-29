@@ -12,13 +12,13 @@ use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSaturationEffect, IDCompositionScaleTransform, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DwmUpdateThumbnailProperties, DWMWA_EXCLUDED_FROM_PEEK,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DwmFlush, DwmQueryThumbnailSourceSize, DwmSetWindowAttribute, DwmUpdateThumbnailProperties,
+    DWMWA_EXCLUDED_FROM_PEEK, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::geometry::{
@@ -326,35 +326,191 @@ fn query_window_rect_or_vscreen(hwnd: HWND, fallback: RECT) -> RECT {
     }
 }
 
-fn query_desktop_icons_rect(desk_src: HWND, fallback: RECT) -> RECT {
+fn query_desktop_listview_rect(desk_src: HWND) -> Option<RECT> {
     let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
-    let mut desk_rc = query_window_rect_or_vscreen(desk_src, fallback);
-    // SAFETY: Checking child `SHELLDLL_DefView` -> `SysListView32` physical bounds under PMv2
-    // so dual-monitor icon layouts (including negative coordinates) align 1:1 with the virtual desktop.
+    // SAFETY: Checking child `SHELLDLL_DefView` -> `SysListView32` physical bounds under PMv2.
     unsafe {
-        if let Ok(def_view) = FindWindowExW(desk_src, None, w!("SHELLDLL_DefView"), None) {
-            if !def_view.0.is_null() {
-                if let Ok(list_view) = FindWindowExW(def_view, None, w!("SysListView32"), None) {
-                    if !list_view.0.is_null() && IsWindow(list_view).as_bool() {
-                        let mut lv_rc = RECT::default();
-                        if GetWindowRect(list_view, &mut lv_rc).is_ok()
-                            && lv_rc.right > lv_rc.left
-                            && lv_rc.bottom > lv_rc.top
-                        {
-                            let lv_w = (lv_rc.right - lv_rc.left) as i64;
-                            let lv_h = (lv_rc.bottom - lv_rc.top) as i64;
-                            let d_w = (desk_rc.right - desk_rc.left) as i64;
-                            let d_h = (desk_rc.bottom - desk_rc.top) as i64;
-                            if lv_w * lv_h >= d_w * d_h {
-                                desk_rc = lv_rc;
-                            }
-                        }
-                    }
-                }
-            }
+        let def_view = FindWindowExW(desk_src, None, w!("SHELLDLL_DefView"), None).ok()?;
+        if def_view.0.is_null() {
+            return None;
+        }
+        let list_view = FindWindowExW(def_view, None, w!("SysListView32"), None).ok()?;
+        if list_view.0.is_null() || !IsWindow(list_view).as_bool() {
+            return None;
+        }
+        let mut lv_rc = RECT::default();
+        if GetWindowRect(list_view, &mut lv_rc).is_ok()
+            && lv_rc.right > lv_rc.left
+            && lv_rc.bottom > lv_rc.top
+        {
+            Some(lv_rc)
+        } else {
+            None
         }
     }
-    desk_rc
+}
+
+fn query_thumb_source_size(thumb: isize) -> Option<(i32, i32)> {
+    if thumb == 0 {
+        return None;
+    }
+    // SAFETY: Querying native DWM source surface dimensions for a live thumbnail handle.
+    let sz = unsafe { DwmQueryThumbnailSourceSize(thumb).ok()? };
+    if sz.cx > 0 && sz.cy > 0 {
+        Some((sz.cx, sz.cy))
+    } else {
+        None
+    }
+}
+
+/// Computes `(dest_local_rect, anchor_virtual_rect)` for a `#147` desktop/WorkerW thumbnail so DWM
+/// always maps 1:1 to `DwmQueryThumbnailSourceSize` and never stretches a single-monitor source
+/// across a multi-monitor virtual desktop.
+pub fn compute_desktop_thumb_dest_and_rect(
+    desk_win_rc: RECT,
+    lv_rc: Option<RECT>,
+    src_size: Option<(i32, i32)>,
+    virtual_rect: RECT,
+) -> (RECT, RECT) {
+    let valid = |r: RECT| r.right > r.left && r.bottom > r.top;
+    let base_win = if valid(desk_win_rc) {
+        desk_win_rc
+    } else {
+        virtual_rect
+    };
+
+    if let Some((sw, sh)) = src_size.filter(|&(w, h)| w > 0 && h > 0) {
+        let dest = RECT {
+            left: 0,
+            top: 0,
+            right: sw,
+            bottom: sh,
+        };
+        let win_w = base_win.right - base_win.left;
+        let win_h = base_win.bottom - base_win.top;
+        let vw = virtual_rect.right - virtual_rect.left;
+        let vh = virtual_rect.bottom - virtual_rect.top;
+
+        let anchor = if sw == win_w && sh == win_h {
+            base_win
+        } else if let Some(lv) = lv_rc.filter(|&r| valid(r) && (r.right - r.left) == sw && (r.bottom - r.top) == sh) {
+            lv
+        } else if sw == vw && sh == vh {
+            virtual_rect
+        } else if virtual_rect.left <= 0
+            && virtual_rect.top <= 0
+            && sw <= virtual_rect.right
+            && sh <= virtual_rect.bottom
+        {
+            // Source only spans primary monitor starting at (0, 0): anchor at primary origin
+            // instead of negative virtual origin so icons stay aligned without stretching.
+            RECT {
+                left: 0,
+                top: 0,
+                right: sw,
+                bottom: sh,
+            }
+        } else {
+            RECT {
+                left: base_win.left,
+                top: base_win.top,
+                right: base_win.left + sw,
+                bottom: base_win.top + sh,
+            }
+        };
+        return (dest, anchor);
+    }
+
+    let best_rc = match lv_rc.filter(|&r| valid(r)) {
+        Some(lv) => {
+            let lv_area = ((lv.right - lv.left) as i64) * ((lv.bottom - lv.top) as i64);
+            let win_area = ((base_win.right - base_win.left) as i64)
+                * ((base_win.bottom - base_win.top) as i64);
+            if lv_area >= win_area {
+                lv
+            } else {
+                base_win
+            }
+        }
+        None => base_win,
+    };
+    let dest = RECT {
+        left: 0,
+        top: 0,
+        right: (best_rc.right - best_rc.left).max(1),
+        bottom: (best_rc.bottom - best_rc.top).max(1),
+    };
+    (dest, best_rc)
+}
+
+/// Collects a full multi-monitor, wallpaper, Progman/WorkerW, and desktop-icons diagnostic snapshot.
+pub fn collect_backdrop_diag_lines() -> Vec<String> {
+    let _dpi = crate::geometry::DpiContextGuard::enter_pm_v2();
+    let vscreen = query_virtual_screen();
+    let virtual_rect = vscreen_to_rect(vscreen);
+    let mut lines = crate::wallpaper::collect_wallpaper_diag_lines(virtual_rect);
+
+    // SAFETY: Inspecting Progman / WorkerW / SHELLDLL_DefView / SysListView32 hierarchy under PMv2.
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
+        if !progman.0.is_null() {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(progman, &mut rc);
+            let has_def = FindWindowExW(progman, None, w!("SHELLDLL_DefView"), None)
+                .ok()
+                .is_some_and(|h| !h.0.is_null());
+            let lv = query_desktop_listview_rect(progman);
+            lines.push(format!(
+                "Progman=0x{:X} vis={} rect=({},{})..({},{}) has_defview={} listview={lv:?}",
+                progman.0 as usize,
+                IsWindowVisible(progman).as_bool(),
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                has_def
+            ));
+        } else {
+            lines.push("Progman=none".to_string());
+        }
+
+        let mut cur = HWND::default();
+        let mut idx = 0usize;
+        for _ in 0..64 {
+            let Ok(next) = FindWindowExW(None, cur, w!("WorkerW"), None) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            cur = next;
+            let vis = IsWindowVisible(next).as_bool();
+            let has_def = FindWindowExW(next, None, w!("SHELLDLL_DefView"), None)
+                .ok()
+                .is_some_and(|h| !h.0.is_null());
+            if vis || has_def {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(next, &mut rc);
+                let lv = if has_def {
+                    query_desktop_listview_rect(next)
+                } else {
+                    None
+                };
+                lines.push(format!(
+                    "WorkerW[{idx}]=0x{:X} vis={vis} rect=({},{})..({},{}) has_defview={has_def} listview={lv:?}",
+                    next.0 as usize, rc.left, rc.top, rc.right, rc.bottom
+                ));
+                idx += 1;
+            }
+        }
+        let chosen = find_desktop_shell_hwnd();
+        lines.push(format!(
+            "selected_desktop_shell_hwnd={}",
+            chosen.map_or_else(|| "none".to_string(), |h| format!("0x{:X}", h.0 as usize))
+        ));
+    }
+
+    lines
 }
 
 type LayerClipKey = ((i32, i32), (u32, u32), (i32, i32, i32, i32), i32);
@@ -372,6 +528,11 @@ pub struct Win10SharedVisualBackdrop {
     wallpaper_wrapper: Option<IDCompositionVisual2>,
     wallpaper_visual: Option<IDCompositionVisual2>,
     wallpaper_scale: Option<IDCompositionScaleTransform>,
+
+    live_wp_visual: Option<IDCompositionVisual2>,
+    live_wp_thumb: isize,
+    live_wp_hwnd: Option<HWND>,
+    live_wp_rect: Option<RECT>,
 
     desktop_visual: Option<IDCompositionVisual2>,
     desktop_thumb: isize,
@@ -407,6 +568,10 @@ impl Win10SharedVisualBackdrop {
             wallpaper_wrapper: None,
             wallpaper_visual: None,
             wallpaper_scale: None,
+            live_wp_visual: None,
+            live_wp_thumb: 0,
+            live_wp_hwnd: None,
+            live_wp_rect: None,
             desktop_visual: None,
             desktop_thumb: 0,
             desktop_hwnd: None,
@@ -454,11 +619,12 @@ impl Win10SharedVisualBackdrop {
         Ok(())
     }
 
-    fn rebind_desktop_icons_visual(
+    fn rebind_live_wallpaper_visual(
         &mut self,
         ctx: &GlassGraphicsContext,
         hwnd: HWND,
         virtual_rect: RECT,
+        force_rebind: bool,
     ) -> bool {
         let Some(api) = self.api else {
             return false;
@@ -470,34 +636,149 @@ impl Win10SharedVisualBackdrop {
             return false;
         };
 
-        let next_src = find_desktop_shell_hwnd();
-        if next_src == self.desktop_hwnd && self.desktop_thumb != 0 {
-            if let Some(desk_src) = next_src {
-                let new_rc = query_desktop_icons_rect(desk_src, virtual_rect);
-                if self.desktop_rect != Some(new_rc) {
-                    self.desktop_rect = Some(new_rc);
+        let detected = crate::wallpaper::find_live_wallpaper_workerw();
+        let next_hwnd = detected.map(|h| h.hwnd);
+
+        if !force_rebind && next_hwnd == self.live_wp_hwnd && self.live_wp_thumb != 0 {
+            if let Some(live) = detected {
+                let src_size = query_thumb_source_size(self.live_wp_thumb);
+                let (dest_rc, anchor_rc) =
+                    compute_desktop_thumb_dest_and_rect(live.rect, None, src_size, virtual_rect);
+                if self.live_wp_rect != Some(anchor_rc) {
+                    self.live_wp_rect = Some(anchor_rc);
                     let props = DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
-                        rcDestination: RECT {
-                            left: 0,
-                            top: 0,
-                            right: (new_rc.right - new_rc.left).max(1),
-                            bottom: (new_rc.bottom - new_rc.top).max(1),
-                        },
+                        rcDestination: dest_rc,
                         fSourceClientAreaOnly: BOOL(0),
                         ..Default::default()
                     };
-                    // SAFETY: Updating `#147` desktop thumbnail destination dimensions on monitor change.
+                    // SAFETY: Updating `#147` live wallpaper thumbnail destination dimensions.
                     unsafe {
-                        let _ = DwmUpdateThumbnailProperties(self.desktop_thumb, &props);
+                        let _ = DwmUpdateThumbnailProperties(self.live_wp_thumb, &props);
                     }
+                    self.last_clip_key = None;
                     return true;
                 }
             }
             return false;
         }
 
-        // Remove previous desktop visual/thumbnail if Progman <-> WorkerW switched or was missing.
+        if let Some(old_vis) = self.live_wp_visual.take() {
+            // SAFETY: Removing stale live wallpaper `#147` visual from `composite_layer`.
+            unsafe {
+                let _ = composite_layer.RemoveVisual(&old_vis);
+            }
+        }
+        if self.live_wp_thumb != 0 {
+            api.unregister_thumbnail(self.live_wp_thumb);
+            self.live_wp_thumb = 0;
+        }
+        let had_prev = self.live_wp_hwnd.is_some();
+        self.live_wp_hwnd = None;
+        self.live_wp_rect = None;
+
+        let Some(live) = detected else {
+            return had_prev;
+        };
+        let (init_dest, init_anchor) =
+            compute_desktop_thumb_dest_and_rect(live.rect, None, None, virtual_rect);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE
+                | DWM_TNP_RECTDESTINATION
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: init_dest,
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: BOOL(0),
+            ..Default::default()
+        };
+        let created = [2u32, 0u32, 1u32].into_iter().find_map(|flags| {
+            api.create_single_thumbnail_visual(hwnd, live.hwnd, flags, &props, ctx.desktop_device())
+                .ok()
+        });
+        if let Some((live_vis, l_thumb)) = created {
+            let src_size = query_thumb_source_size(l_thumb);
+            let (exact_dest, exact_anchor) =
+                compute_desktop_thumb_dest_and_rect(live.rect, None, src_size, virtual_rect);
+            if exact_dest != init_dest {
+                let upd = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: exact_dest,
+                    fSourceClientAreaOnly: BOOL(0),
+                    ..Default::default()
+                };
+                // SAFETY: Aligning live wallpaper `#147` thumbnail 1:1 with `DwmQueryThumbnailSourceSize`.
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(l_thumb, &upd);
+                }
+            }
+            // SAFETY: Inserting live wallpaper visual directly above `wallpaper_wrapper` and below `desktop_visual`.
+            let add_ok = unsafe { composite_layer.AddVisual(&live_vis, true, wp_wrapper) };
+            if add_ok.is_ok() {
+                self.live_wp_visual = Some(live_vis);
+                self.live_wp_thumb = l_thumb;
+                self.live_wp_hwnd = Some(live.hwnd);
+                self.live_wp_rect = Some(exact_anchor);
+                self.last_clip_key = None;
+                return true;
+            } else {
+                api.unregister_thumbnail(l_thumb);
+            }
+        }
+        let _ = init_anchor;
+        had_prev
+    }
+
+    fn rebind_desktop_icons_visual(
+        &mut self,
+        ctx: &GlassGraphicsContext,
+        hwnd: HWND,
+        virtual_rect: RECT,
+        force_rebind: bool,
+    ) -> bool {
+        let Some(api) = self.api else {
+            return false;
+        };
+        let Some(composite_layer) = &self.composite_layer else {
+            return false;
+        };
+        let Some(ref_below) = self
+            .live_wp_visual
+            .as_ref()
+            .or(self.wallpaper_wrapper.as_ref())
+        else {
+            return false;
+        };
+
+        let next_src = find_desktop_shell_hwnd();
+        if !force_rebind && next_src == self.desktop_hwnd && self.desktop_thumb != 0 {
+            if let Some(desk_src) = next_src {
+                let win_rc = query_window_rect_or_vscreen(desk_src, virtual_rect);
+                let lv_rc = query_desktop_listview_rect(desk_src);
+                let src_size = query_thumb_source_size(self.desktop_thumb);
+                let (dest_rc, anchor_rc) =
+                    compute_desktop_thumb_dest_and_rect(win_rc, lv_rc, src_size, virtual_rect);
+                if self.desktop_rect != Some(anchor_rc) {
+                    self.desktop_rect = Some(anchor_rc);
+                    let props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+                        rcDestination: dest_rc,
+                        fSourceClientAreaOnly: BOOL(0),
+                        ..Default::default()
+                    };
+                    // SAFETY: Updating `#147` desktop thumbnail destination dimensions to match real DWM source size.
+                    unsafe {
+                        let _ = DwmUpdateThumbnailProperties(self.desktop_thumb, &props);
+                    }
+                    self.last_clip_key = None;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Remove previous desktop visual/thumbnail on monitor change or Progman <-> WorkerW switch.
         if let Some(old_vis) = self.desktop_visual.take() {
             // SAFETY: Removing stale `#147` visual from `composite_layer`.
             unsafe {
@@ -514,18 +795,15 @@ impl Win10SharedVisualBackdrop {
         let Some(desk_src) = next_src else {
             return true;
         };
-        let desk_rc = query_desktop_icons_rect(desk_src, virtual_rect);
+        let win_rc = query_window_rect_or_vscreen(desk_src, virtual_rect);
+        let lv_rc = query_desktop_listview_rect(desk_src);
+        let (init_dest, _) = compute_desktop_thumb_dest_and_rect(win_rc, lv_rc, None, virtual_rect);
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_VISIBLE
                 | DWM_TNP_RECTDESTINATION
                 | DWM_TNP_OPACITY
                 | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: RECT {
-                left: 0,
-                top: 0,
-                right: (desk_rc.right - desk_rc.left).max(1),
-                bottom: (desk_rc.bottom - desk_rc.top).max(1),
-            },
+            rcDestination: init_dest,
             opacity: 255,
             fVisible: true.into(),
             fSourceClientAreaOnly: BOOL(0),
@@ -536,13 +814,28 @@ impl Win10SharedVisualBackdrop {
                 .ok()
         });
         if let Some((desk_vis, d_thumb)) = created_147 {
-            // SAFETY: Adding `#147` desktop thumbnail visual inside `composite_layer` right above `wallpaper_wrapper`.
-            let add_ok = unsafe { composite_layer.AddVisual(&desk_vis, true, wp_wrapper) };
+            let src_size = query_thumb_source_size(d_thumb);
+            let (exact_dest, exact_anchor) =
+                compute_desktop_thumb_dest_and_rect(win_rc, lv_rc, src_size, virtual_rect);
+            if exact_dest != init_dest {
+                let upd = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: exact_dest,
+                    fSourceClientAreaOnly: BOOL(0),
+                    ..Default::default()
+                };
+                // SAFETY: Updating `#147` desktop thumbnail destination to 1:1 DWM source size.
+                unsafe {
+                    let _ = DwmUpdateThumbnailProperties(d_thumb, &upd);
+                }
+            }
+            // SAFETY: Adding `#147` desktop thumbnail visual inside `composite_layer` right above wallpaper/live-wallpaper.
+            let add_ok = unsafe { composite_layer.AddVisual(&desk_vis, true, ref_below) };
             if add_ok.is_ok() {
                 self.desktop_visual = Some(desk_vis);
                 self.desktop_thumb = d_thumb;
                 self.desktop_hwnd = Some(desk_src);
-                self.desktop_rect = Some(desk_rc);
+                self.desktop_rect = Some(exact_anchor);
                 self.last_clip_key = None;
             } else {
                 api.unregister_thumbnail(d_thumb);
@@ -586,6 +879,16 @@ impl Win10SharedVisualBackdrop {
                 self.last_client_origin,
                 self.last_client_size,
                 virtual_rect,
+                self.last_blur_radius,
+            )?;
+        }
+        if let Some(live_vis) = &self.live_wp_visual {
+            let live_rc = self.live_wp_rect.unwrap_or(virtual_rect);
+            apply_layer_offset_and_roi(
+                live_vis,
+                self.last_client_origin,
+                self.last_client_size,
+                live_rc,
                 self.last_blur_radius,
             )?;
         }
@@ -711,6 +1014,10 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.wallpaper_wrapper = Some(wallpaper_wrapper);
         self.wallpaper_visual = Some(wallpaper_visual);
         self.wallpaper_scale = Some(wallpaper_scale);
+        self.live_wp_visual = None;
+        self.live_wp_thumb = 0;
+        self.live_wp_hwnd = None;
+        self.live_wp_rect = None;
         self.desktop_visual = None;
         self.desktop_thumb = 0;
         self.desktop_hwnd = None;
@@ -718,7 +1025,8 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         self.shared_visual = Some(shared_visual);
         self.thumb = thumb;
 
-        self.rebind_desktop_icons_visual(ctx, hwnd, fallback_vrect);
+        self.rebind_live_wallpaper_visual(ctx, hwnd, fallback_vrect, true);
+        self.rebind_desktop_icons_visual(ctx, hwnd, fallback_vrect, true);
 
         self.cached_vscreen = Some(vscreen);
         self.last_virtual_rect = None;
@@ -769,8 +1077,14 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             dirty = true;
         }
 
+        if monitors_changed
+            && self.rebind_live_wallpaper_visual(ctx, hwnd, virtual_rect, true)
+        {
+            dirty = true;
+        }
+
         if (monitors_changed || self.desktop_thumb == 0)
-            && self.rebind_desktop_icons_visual(ctx, hwnd, virtual_rect)
+            && self.rebind_desktop_icons_visual(ctx, hwnd, virtual_rect, monitors_changed)
         {
             dirty = true;
         }
@@ -894,6 +1208,9 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
     fn refresh_wallpaper(&mut self, ctx: &GlassGraphicsContext) -> Result<(), GlassError> {
         let vscreen = self.cached_vscreen.unwrap_or_else(query_virtual_screen);
         let virtual_rect = vscreen_to_rect(vscreen);
+        if let Some(attached) = self.attached_hwnd {
+            let _ = self.rebind_live_wallpaper_visual(ctx, attached, virtual_rect, false);
+        }
         self.bind_wallpaper(ctx, virtual_rect, true)
     }
 
@@ -916,6 +1233,9 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
                     if let Some(desk) = &self.desktop_visual {
                         let _ = comp.RemoveVisual(desk);
                     }
+                    if let Some(live) = &self.live_wp_visual {
+                        let _ = comp.RemoveVisual(live);
+                    }
                     if let Some(wp_wrapper) = &self.wallpaper_wrapper {
                         if let Some(wp) = &self.wallpaper_visual {
                             let _ = wp_wrapper.RemoveVisual(wp);
@@ -933,6 +1253,9 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
             if self.desktop_thumb != 0 {
                 api.unregister_thumbnail(self.desktop_thumb);
             }
+            if self.live_wp_thumb != 0 {
+                api.unregister_thumbnail(self.live_wp_thumb);
+            }
         }
         if let Some(hwnd) = self.attached_hwnd.take() {
             // SAFETY: Restoring `DWMWA_EXCLUDED_FROM_PEEK` on detach.
@@ -948,11 +1271,15 @@ impl BackdropProvider for Win10SharedVisualBackdrop {
         }
         self.thumb = 0;
         self.desktop_thumb = 0;
+        self.live_wp_thumb = 0;
+        self.live_wp_hwnd = None;
+        self.live_wp_rect = None;
         self.desktop_hwnd = None;
         self.desktop_rect = None;
         self.target_hwnd = None;
         self.shared_visual = None;
         self.desktop_visual = None;
+        self.live_wp_visual = None;
         self.wallpaper_wrapper = None;
         self.wallpaper_visual = None;
         self.wallpaper_scale = None;
@@ -1310,5 +1637,36 @@ mod tests {
         let (rox, roy, _) = compute_layer_offset_and_roi((2200, 120), (800, 600), right_vrect, 8.0);
         assert_eq!(right_src.left + (-rox as i32), 2200);
         assert_eq!(right_src.top + (-roy as i32), 120);
+    }
+
+    #[test]
+    fn test_desktop_thumb_never_stretches_single_monitor_source_across_dual_desktop() {
+        let vrect = RECT {
+            left: -1920,
+            top: 0,
+            right: 1366,
+            bottom: 1080,
+        };
+        let desk_win_rc = vrect;
+        // Case 1: DWM thumbnail source only reports primary monitor size (1366x768) -> must keep 1:1 dest size.
+        let (dest_single, anchor_single) = compute_desktop_thumb_dest_and_rect(
+            desk_win_rc,
+            Some(vrect),
+            Some((1366, 768)),
+            vrect,
+        );
+        assert_eq!(dest_single, RECT { left: 0, top: 0, right: 1366, bottom: 768 });
+        assert_eq!(anchor_single.right - anchor_single.left, 1366);
+        assert_eq!(anchor_single.bottom - anchor_single.top, 768);
+
+        // Case 2: DWM thumbnail source covers full dual-monitor virtual screen (3286x1080).
+        let (dest_dual, anchor_dual) = compute_desktop_thumb_dest_and_rect(
+            desk_win_rc,
+            Some(vrect),
+            Some((3286, 1080)),
+            vrect,
+        );
+        assert_eq!(dest_dual, RECT { left: 0, top: 0, right: 3286, bottom: 1080 });
+        assert_eq!(anchor_dual, vrect);
     }
 }

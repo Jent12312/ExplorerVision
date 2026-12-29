@@ -8,8 +8,8 @@ pub mod surface;
 pub mod wallpaper;
 
 pub use backdrop::{
-    create_backdrop_provider, BackdropProvider, FrostedFallbackBackdrop, Win10SharedVisualBackdrop,
-    Win11HostBackdrop,
+    collect_backdrop_diag_lines, compute_desktop_thumb_dest_and_rect, create_backdrop_provider,
+    BackdropProvider, FrostedFallbackBackdrop, Win10SharedVisualBackdrop, Win11HostBackdrop,
 };
 pub use caption_overlay::{
     compute_caption_layout, CaptionButton, CaptionButtonsOverlay, CaptionLayout,
