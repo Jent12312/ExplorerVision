@@ -7,6 +7,8 @@
 #include <windows.ui.xaml.media.h>
 #include <windows.ui.xaml.controls.h>
 #include <windows.ui.xaml.shapes.h>
+#include <windows.ui.xaml.hosting.h>
+#include <windows.ui.composition.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -23,6 +25,8 @@ using namespace ABI::Windows::UI::Xaml;
 using namespace ABI::Windows::UI::Xaml::Media;
 using namespace ABI::Windows::UI::Xaml::Controls;
 using namespace ABI::Windows::UI::Xaml::Shapes;
+namespace Wuc = ABI::Windows::UI::Composition;
+namespace Wuxh = ABI::Windows::UI::Xaml::Hosting;
 
 /* ---- Undocumented Win10 XAML Window transparency interface (Windows.UI.Xaml.dll) ---- */
 MIDL_INTERFACE("06636c29-5a17-458d-8ea2-2422d997a922")
@@ -104,6 +108,8 @@ static HWND g_last_wca_hwnd = NULL;
 static LONG g_last_wca_state = -1;
 static volatile LONG g_cfg_active = 0;
 static volatile LONG g_cfg_is_dark = 1;
+static volatile LONG g_cfg_corner_radius_tenths = 0;
+static volatile LONG g_cfg_diag_enabled = 0;
 static volatile LONG g_force_xaml_sync = 1;
 
 /* UI-thread-only state */
@@ -115,6 +121,10 @@ static int g_saved_brush_count = 0;
 static DWORD g_last_ui_sync_tick = 0;
 static BOOL g_ui_in_sync = FALSE;
 static BOOL g_ui_was_active = FALSE;
+static Wuc::IVisual *g_clipped_visual = NULL;
+static LONG g_clip_w_tenths = 0;
+static LONG g_clip_h_tenths = 0;
+static LONG g_clip_r_tenths = 0;
 
 /* Diagnostics */
 static volatile LONG g_last_wca_ret = -1;
@@ -134,6 +144,9 @@ static volatile LONG g_last_up_steps = 0;
 static volatile LONG g_last_xst_hr = 0;
 static volatile LONG g_last_xst_was = -1;
 static volatile LONG g_last_xst_now = -1;
+static volatile LONG g_last_clip_flags = 0;
+static volatile LONG g_last_clip_r_tenths = 0;
+static volatile LONG g_last_clip_hr = 0;
 static BOOL g_has_orig_xst = FALSE;
 static boolean g_orig_xst_transparent = FALSE;
 
@@ -221,7 +234,13 @@ static BOOL read_config_seqlock(GlassUwpSharedConfig *out) {
     return FALSE;
 }
 
-static void publish_surface_report(HWND core, BOOL visible, const RECT *panel_rc) {
+static void publish_surface_report(
+    HWND core,
+    BOOL visible,
+    const RECT *panel_rc,
+    uint32_t clip_flags,
+    uint32_t clipped_radius_tenths
+) {
     if (!g_shm_rw || !g_shm_writable) return;
     // The visibility worker and XAML thread must never interleave seqlock writes.
     if (!TryAcquireSRWLockExclusive(&g_report_lock)) return;
@@ -242,13 +261,16 @@ static void publish_surface_report(HWND core, BOOL visible, const RECT *panel_rc
             slot->top = (int32_t)panel_rc->top;
             slot->right = (int32_t)panel_rc->right;
             slot->bottom = (int32_t)panel_rc->bottom;
+            slot->clip_flags = clip_flags;
+            slot->clipped_radius_tenths = clipped_radius_tenths;
         } else {
             slot->left = 0;
             slot->top = 0;
             slot->right = 0;
             slot->bottom = 0;
+            slot->clip_flags = 0;
+            slot->clipped_radius_tenths = 0;
         }
-        slot->_pad = 0;
         MemoryBarrier();
         slot->seq = even;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -388,10 +410,10 @@ static void write_uwp_diag(
             GetWindowRect(core, &rc);
         }
 
-        char buf[1200];
+        char buf[1400];
         int len = wsprintfA(
             buf,
-            "kind=%ld pid=%lu cfg_ok=%d shm_rw=%d active=%d dark=%ld core=0x%p count=%d vis=%d cloak=%d ready=%ld rect=%ld,%ld,%ld,%ld panel=%ld,%ld,%ld,%ld frame=%ld up=%ld xst_hr=0x%08lX xst=%ld->%ld wca=%ld state=%ld err=%ld win_hr=0x%08lX syncs=%ld xaml_nodes=%ld cleared=%ld tot_clr=%ld\r\n",
+            "kind=%ld pid=%lu cfg_ok=%d shm_rw=%d active=%d dark=%ld core=0x%p count=%d vis=%d cloak=%d ready=%ld rect=%ld,%ld,%ld,%ld panel=%ld,%ld,%ld,%ld frame=%ld up=%ld xst_hr=0x%08lX xst=%ld->%ld clip=%ld clip_r=%ld clip_hr=0x%08lX wca=%ld state=%ld err=%ld win_hr=0x%08lX syncs=%ld xaml_nodes=%ld cleared=%ld tot_clr=%ld\r\n",
             (long)g_target_kind,
             (unsigned long)GetCurrentProcessId(),
             cfg_ok ? 1 : 0,
@@ -413,6 +435,9 @@ static void write_uwp_diag(
             (unsigned long)InterlockedCompareExchange(&g_last_xst_hr, 0, 0),
             (long)InterlockedCompareExchange(&g_last_xst_was, 0, 0),
             (long)InterlockedCompareExchange(&g_last_xst_now, 0, 0),
+            (long)InterlockedCompareExchange(&g_last_clip_flags, 0, 0),
+            (long)InterlockedCompareExchange(&g_last_clip_r_tenths, 0, 0),
+            (unsigned long)InterlockedCompareExchange(&g_last_clip_hr, 0, 0),
             (long)InterlockedCompareExchange(&g_last_wca_ret, 0, 0),
             (long)g_last_wca_state,
             (long)InterlockedCompareExchange(&g_last_wca_err, 0, 0),
@@ -594,6 +619,156 @@ static void restore_all_saved_ui(void) {
     }
 }
 
+static void clear_composition_clip(void) {
+    __try {
+        if (g_clipped_visual) {
+            g_clipped_visual->put_Clip(NULL);
+            g_clipped_visual->Release();
+            g_clipped_visual = NULL;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_clipped_visual = NULL;
+    }
+    g_clip_w_tenths = 0;
+    g_clip_h_tenths = 0;
+    g_clip_r_tenths = 0;
+    InterlockedExchange(&g_last_clip_flags, 0);
+    InterlockedExchange(&g_last_clip_r_tenths, 0);
+}
+
+static BOOL apply_composition_rounded_clip(
+    IUIElement *target_ui,
+    float width_dip,
+    float height_dip,
+    float radius_dip,
+    uint32_t *out_applied_r_tenths
+) {
+    if (out_applied_r_tenths) *out_applied_r_tenths = 0;
+    if (!target_ui || width_dip <= 10.0f || height_dip <= 10.0f) {
+        clear_composition_clip();
+        return FALSE;
+    }
+    float max_r = (width_dip < height_dip ? width_dip : height_dip) * 0.5f;
+    float eff_r = radius_dip < max_r ? radius_dip : max_r;
+    if (eff_r <= 0.5f) {
+        clear_composition_clip();
+        return FALSE;
+    }
+
+    LONG w_t = (LONG)(width_dip * 10.0f + 0.5f);
+    LONG h_t = (LONG)(height_dip * 10.0f + 0.5f);
+    LONG r_t = (LONG)(eff_r * 10.0f + 0.5f);
+
+    HSTRING_HEADER ecp_hdr;
+    HSTRING ecp_cls = NULL;
+    if (!make_hstr_ref(L"Windows.UI.Xaml.Hosting.ElementCompositionPreview", &ecp_hdr, &ecp_cls)) {
+        return FALSE;
+    }
+
+    Wuxh::IElementCompositionPreviewStatics *ecp = NULL;
+    HRESULT hr = g_fn_ro_get_factory(
+        ecp_cls, __uuidof(Wuxh::IElementCompositionPreviewStatics), (void **)&ecp);
+    if (FAILED(hr) || !ecp) {
+        InterlockedExchange(&g_last_clip_hr, (LONG)hr);
+        return FALSE;
+    }
+
+    Wuc::IVisual *visual = NULL;
+    hr = ecp->GetElementVisual(target_ui, &visual);
+    ecp->Release();
+    if (FAILED(hr) || !visual) {
+        InterlockedExchange(&g_last_clip_hr, (LONG)hr);
+        return FALSE;
+    }
+
+    if (g_clipped_visual == visual
+        && g_clip_w_tenths == w_t
+        && g_clip_h_tenths == h_t
+        && g_clip_r_tenths == r_t) {
+        visual->Release();
+        if (out_applied_r_tenths) *out_applied_r_tenths = (uint32_t)r_t;
+        return TRUE;
+    }
+
+    if (g_clipped_visual && g_clipped_visual != visual) {
+        g_clipped_visual->put_Clip(NULL);
+        g_clipped_visual->Release();
+        g_clipped_visual = NULL;
+        g_clip_w_tenths = 0;
+        g_clip_h_tenths = 0;
+        g_clip_r_tenths = 0;
+    }
+
+    BOOL applied = FALSE;
+    Wuc::ICompositionObject *comp_obj = NULL;
+    hr = visual->QueryInterface(__uuidof(Wuc::ICompositionObject), (void **)&comp_obj);
+    if (SUCCEEDED(hr) && comp_obj) {
+        Wuc::ICompositor *compositor = NULL;
+        hr = comp_obj->get_Compositor(&compositor);
+        if (SUCCEEDED(hr) && compositor) {
+            Wuc::ICompositor5 *comp5 = NULL;
+            Wuc::ICompositor6 *comp6 = NULL;
+            HRESULT hr5 = compositor->QueryInterface(__uuidof(Wuc::ICompositor5), (void **)&comp5);
+            HRESULT hr6 = compositor->QueryInterface(__uuidof(Wuc::ICompositor6), (void **)&comp6);
+            hr = FAILED(hr5) ? hr5 : hr6;
+            if (SUCCEEDED(hr5) && comp5 && SUCCEEDED(hr6) && comp6) {
+                Wuc::ICompositionRoundedRectangleGeometry *rrect = NULL;
+                hr = comp5->CreateRoundedRectangleGeometry(&rrect);
+                if (SUCCEEDED(hr) && rrect) {
+                    ABI::Windows::Foundation::Numerics::Vector2 off = {0.0f, 0.0f};
+                    ABI::Windows::Foundation::Numerics::Vector2 sz = {width_dip, height_dip};
+                    ABI::Windows::Foundation::Numerics::Vector2 cr = {eff_r, eff_r};
+                    rrect->put_Offset(off);
+                    rrect->put_Size(sz);
+                    rrect->put_CornerRadius(cr);
+
+                    Wuc::ICompositionGeometry *geom = NULL;
+                    hr = rrect->QueryInterface(__uuidof(Wuc::ICompositionGeometry), (void **)&geom);
+                    if (SUCCEEDED(hr) && geom) {
+                        Wuc::ICompositionGeometricClip *geo_clip = NULL;
+                        hr = comp6->CreateGeometricClipWithGeometry(geom, &geo_clip);
+                        if (SUCCEEDED(hr) && geo_clip) {
+                            Wuc::ICompositionClip *clip = NULL;
+                            hr = geo_clip->QueryInterface(__uuidof(Wuc::ICompositionClip), (void **)&clip);
+                            if (SUCCEEDED(hr) && clip) {
+                                hr = visual->put_Clip(clip);
+                                if (SUCCEEDED(hr)) {
+                                    applied = TRUE;
+                                }
+                                clip->Release();
+                            }
+                            geo_clip->Release();
+                        }
+                        geom->Release();
+                    }
+                    rrect->Release();
+                }
+            }
+            if (comp6) comp6->Release();
+            if (comp5) comp5->Release();
+            compositor->Release();
+        }
+        comp_obj->Release();
+    }
+
+    InterlockedExchange(&g_last_clip_hr, (LONG)hr);
+    if (applied) {
+        if (g_clipped_visual != visual) {
+            g_clipped_visual = visual;
+        } else {
+            visual->Release();
+        }
+        g_clip_w_tenths = w_t;
+        g_clip_h_tenths = h_t;
+        g_clip_r_tenths = r_t;
+        if (out_applied_r_tenths) *out_applied_r_tenths = (uint32_t)r_t;
+        return TRUE;
+    }
+
+    visual->Release();
+    return FALSE;
+}
+
 static void try_clear_slot(
     IUnknown *node_unk,
     int slot,
@@ -691,9 +866,15 @@ struct WalkCtx {
     BOOL can_clear;
     BOOL found_start_frame;
     Rect start_frame_dip;
+    IUIElement *start_frame_ui;
+    float start_frame_local_w;
+    float start_frame_local_h;
     BOOL found_best_fallback;
     double best_fallback_area;
     Rect best_fallback_dip;
+    IUIElement *fallback_ui;
+    float fallback_local_w;
+    float fallback_local_h;
 };
 
 static void compute_dip_bounds(IUIElement *elem_ui, IUIElement *root_ui, double w, double h, Rect *out_rc, BOOL *out_ok) {
@@ -785,6 +966,11 @@ static void walk_visual_tree(IDependencyObject *node, int depth, BOOL in_nav_pan
             if (ok) {
                 ctx->found_start_frame = TRUE;
                 ctx->start_frame_dip = dip_rc;
+                if (ctx->start_frame_ui) ctx->start_frame_ui->Release();
+                ui->AddRef();
+                ctx->start_frame_ui = ui;
+                ctx->start_frame_local_w = (float)w;
+                ctx->start_frame_local_h = (float)h;
             }
         } else if (!ctx->found_start_frame
                    && w >= 220.0 && h >= 240.0
@@ -798,6 +984,11 @@ static void walk_visual_tree(IDependencyObject *node, int depth, BOOL in_nav_pan
                     ctx->found_best_fallback = TRUE;
                     ctx->best_fallback_area = area;
                     ctx->best_fallback_dip = dip_rc;
+                    if (ctx->fallback_ui) ctx->fallback_ui->Release();
+                    ui->AddRef();
+                    ctx->fallback_ui = ui;
+                    ctx->fallback_local_w = (float)w;
+                    ctx->fallback_local_h = (float)h;
                 }
             }
         }
@@ -872,6 +1063,9 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
             if (g_ui_was_active || g_saved_brush_count > 0) {
                 restore_all_saved_ui();
             }
+            if (g_clipped_visual) {
+                clear_composition_clip();
+            }
             if (g_target_kind == GLASS_UWP_TARGET_SEARCH && g_has_orig_xst && ensure_runtime_apis()) {
                 HSTRING_HEADER wh;
                 HSTRING wc = NULL;
@@ -897,7 +1091,7 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
             g_ui_was_active = FALSE;
         }
         if (!active || !is_vis) {
-            publish_surface_report(core, FALSE, NULL);
+            publish_surface_report(core, FALSE, NULL, 0u, 0u);
             g_ui_in_sync = FALSE;
             return;
         }
@@ -908,7 +1102,7 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
             RECT rc;
             BOOL valid = GetWindowRect(core, &rc)
                 && rc.right - rc.left >= 120 && rc.bottom - rc.top >= 120;
-            publish_surface_report(core, valid, valid ? &rc : NULL);
+            publish_surface_report(core, valid, valid ? &rc : NULL, 0u, 0u);
             g_ui_in_sync = FALSE;
             return;
         }
@@ -1011,6 +1205,7 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
         ctx.can_clear = ready;
 
         IDependencyObject *walk_root = NULL;
+        IUIElement *top_ui = NULL;
         LONG up_steps = 0;
         if (SUCCEEDED(root_ui->QueryInterface(__uuidof(IDependencyObject), (void **)&walk_root)) && walk_root) {
             if (g_target_kind == GLASS_UWP_TARGET_SEARCH) {
@@ -1024,14 +1219,12 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
                     up_steps++;
                 }
                 InterlockedExchange(&g_last_up_steps, up_steps);
+                walk_root->QueryInterface(__uuidof(IUIElement), (void **)&top_ui);
             }
 
             walk_visual_tree(walk_root, 0, FALSE, &ctx);
             walk_root->Release();
         }
-
-        vth->Release();
-        root_ui->Release();
 
         RECT panel_rc = core_rc;
         LONG used_frame = 0;
@@ -1055,6 +1248,62 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
             }
         }
 
+        BOOL valid_panel = (panel_rc.right - panel_rc.left) >= 120 && (panel_rc.bottom - panel_rc.top) >= 120;
+        // A missing frame during animation is not a full-screen Start menu.
+        if (g_target_kind == GLASS_UWP_TARGET_START && !used_frame) valid_panel = FALSE;
+
+        uint32_t clip_flags = 0;
+        uint32_t clipped_r_tenths = 0;
+        float req_radius = (float)InterlockedCompareExchange(&g_cfg_corner_radius_tenths, 0, 0) / 10.0f;
+        if (ready && valid_panel && req_radius > 0.5f) {
+            BOOL clipped = FALSE;
+            if (g_target_kind == GLASS_UWP_TARGET_START) {
+                IUIElement *clip_ui = ctx.start_frame_ui ? ctx.start_frame_ui : ctx.fallback_ui;
+                float cw = ctx.start_frame_ui ? ctx.start_frame_local_w : ctx.fallback_local_w;
+                float ch = ctx.start_frame_ui ? ctx.start_frame_local_h : ctx.fallback_local_h;
+                if (clip_ui) {
+                    clipped = apply_composition_rounded_clip(
+                        clip_ui, cw, ch, req_radius, &clipped_r_tenths);
+                }
+            } else {
+                float sw = (float)ctx.core_dip_w;
+                float sh = (float)ctx.core_dip_h;
+                if (top_ui) {
+                    double tw = 0.0, th = 0.0;
+                    IFrameworkElement *tfe = NULL;
+                    if (SUCCEEDED(top_ui->QueryInterface(__uuidof(IFrameworkElement), (void **)&tfe)) && tfe) {
+                        tfe->get_ActualWidth(&tw);
+                        tfe->get_ActualHeight(&th);
+                        tfe->Release();
+                    }
+                    float cw = (tw > 10.0) ? (float)tw : sw;
+                    float ch = (th > 10.0) ? (float)th : sh;
+                    clipped = apply_composition_rounded_clip(
+                        top_ui, cw, ch, req_radius, &clipped_r_tenths);
+                }
+                if (!clipped && top_ui != root_ui) {
+                    clipped = apply_composition_rounded_clip(
+                        root_ui, sw, sh, req_radius, &clipped_r_tenths);
+                }
+            }
+            if (clipped) {
+                clip_flags = GLASS_UWP_CLIP_APPLIED;
+            } else {
+                clip_flags = GLASS_UWP_CLIP_FAILED;
+                clipped_r_tenths = 0;
+            }
+        } else if (g_clipped_visual) {
+            clear_composition_clip();
+        }
+
+        if (ctx.start_frame_ui) ctx.start_frame_ui->Release();
+        if (ctx.fallback_ui) ctx.fallback_ui->Release();
+        if (top_ui) top_ui->Release();
+        vth->Release();
+        root_ui->Release();
+
+        InterlockedExchange(&g_last_clip_flags, (LONG)clip_flags);
+        InterlockedExchange(&g_last_clip_r_tenths, (LONG)clipped_r_tenths);
         InterlockedExchange(&g_last_xaml_nodes, ctx.nodes);
         InterlockedExchange(&g_last_cleared_brushes, ctx.cleared);
         InterlockedExchange(&g_last_used_frame, used_frame);
@@ -1063,10 +1312,7 @@ static void sync_xaml_on_ui_thread(HWND core, BOOL force) {
         InterlockedExchange(&g_last_panel_r, panel_rc.right);
         InterlockedExchange(&g_last_panel_b, panel_rc.bottom);
 
-        BOOL valid_panel = (panel_rc.right - panel_rc.left) >= 120 && (panel_rc.bottom - panel_rc.top) >= 120;
-        // A missing frame during animation is not a full-screen Start menu.
-        if (g_target_kind == GLASS_UWP_TARGET_START && !used_frame) valid_panel = FALSE;
-        publish_surface_report(core, valid_panel, &panel_rc);
+        publish_surface_report(core, valid_panel, &panel_rc, clip_flags, clipped_r_tenths);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     g_ui_in_sync = FALSE;
@@ -1115,6 +1361,8 @@ static DWORD WINAPI uwp_worker_thread(LPVOID unused) {
     BOOL prev_active = FALSE;
     BOOL prev_visible = FALSE;
     HWND prev_core = NULL;
+    LONG prev_cr_tenths = -1;
+    LONG prev_is_dark = -1;
     BOOL wrote_startup = FALSE;
     DWORD visible_ticks = 0;
 
@@ -1123,10 +1371,23 @@ static DWORD WINAPI uwp_worker_thread(LPVOID unused) {
         ZeroMemory(&cfg, sizeof(cfg));
         BOOL ok = read_config_seqlock(&cfg);
         BOOL active = ok ? is_target_enabled(&cfg) : prev_active;
+        BOOL cfg_visual_changed = FALSE;
 
         InterlockedExchange(&g_cfg_active, active ? 1 : 0);
         if (ok) {
-            InterlockedExchange(&g_cfg_is_dark, cfg.is_dark ? 1 : 0);
+            LONG dark_val = cfg.is_dark ? 1 : 0;
+            InterlockedExchange(&g_cfg_is_dark, dark_val);
+            float cr = cfg.corner_radius;
+            if (cr < 0.0f) cr = 0.0f;
+            if (cr > 64.0f) cr = 64.0f;
+            LONG cr_tenths = (LONG)(cr * 10.0f + 0.5f);
+            InterlockedExchange(&g_cfg_corner_radius_tenths, cr_tenths);
+            InterlockedExchange(&g_cfg_diag_enabled, cfg.diag_enabled ? 1 : 0);
+            if (prev_cr_tenths != cr_tenths || prev_is_dark != dark_val) {
+                cfg_visual_changed = TRUE;
+                prev_cr_tenths = cr_tenths;
+                prev_is_dark = dark_val;
+            }
         }
 
         int core_count = 0;
@@ -1142,7 +1403,8 @@ static DWORD WINAPI uwp_worker_thread(LPVOID unused) {
         BOOL state_changed = !wrote_startup
             || (active != prev_active)
             || (visible != prev_visible)
-            || (core != prev_core);
+            || (core != prev_core)
+            || cfg_visual_changed;
 
         if (visible) {
             visible_ticks++;
@@ -1158,26 +1420,26 @@ static DWORD WINAPI uwp_worker_thread(LPVOID unused) {
                 InterlockedExchange(&g_force_xaml_sync, 1);
                 PostMessageW(core, g_sync_msg, 0, 0);
             } else if ((!active && prev_active) || (prev_visible && !visible)) {
-                publish_surface_report(core, FALSE, NULL);
+                publish_surface_report(core, FALSE, NULL, 0u, 0u);
                 InterlockedExchange(&g_force_xaml_sync, 1);
                 PostMessageW(core, g_sync_msg, 0, 0);
             } else {
-                publish_surface_report(core, FALSE, NULL);
+                publish_surface_report(core, FALSE, NULL, 0u, 0u);
             }
         } else if (!has_core && state_changed) {
-            publish_surface_report(NULL, FALSE, NULL);
+            publish_surface_report(NULL, FALSE, NULL, 0u, 0u);
         }
 
-        if (state_changed || (visible && (visible_ticks % 6u) == 0u)) {
+        if (ok && cfg.diag_enabled != 0 && (state_changed || (visible && (visible_ticks % 6u) == 0u))) {
             write_uwp_diag(ok, active, core, core_count, visible, cloaked);
-            wrote_startup = TRUE;
         }
+        wrote_startup = TRUE;
 
         prev_active = active;
         prev_visible = visible;
         prev_core = core;
 
-        DWORD timeout_ms = (active && visible) ? 120u : (active ? 220u : 1500u);
+        DWORD timeout_ms = (active && visible) ? 120u : 4000u;
         if (g_event_handle) {
             MsgWaitForMultipleObjects(1, &g_event_handle, FALSE, timeout_ms, QS_ALLINPUT);
         } else {
